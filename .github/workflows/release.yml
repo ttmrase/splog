@@ -30,6 +30,7 @@ jobs:
           mkdir "$d"
           if [ -f build/Release/splog.exe ]; then cp build/Release/splog.exe "$d/"; else cp build/splog "$d/"; fi
           cp LICENSE THIRD_PARTY_NOTICES.md README.md README.ja.md "$d/"
+          mkdir -p "$d/mcp" && cp mcp/splog_mcp.py mcp/instructions.en.md mcp/instructions.ja.md docs/MCP.md "$d/mcp/"
           if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$d.zip" "$d" > /dev/null; else tar czf "$d.tar.gz" "$d"; fi
       - uses: actions/upload-artifact@v4
         with:

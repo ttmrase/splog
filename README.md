@@ -95,6 +95,19 @@ Messages (errors and the encode report) are in English by default. Set
 (`LC_ALL` / `LC_MESSAGES` / `LANG` starting with `ja`, or a Japanese Windows display
 language). `SPLOG_LANG=en` forces English. JSON output is the same in every language.
 
+## Use from AI assistants (MCP)
+
+`mcp/splog_mcp.py` is an MCP server, so Claude Desktop, Claude Code and other MCP
+clients can read splog logs directly: an overview first, then exact values only where
+needed. It is a single Python file with no dependencies, it is read-only by default,
+and it only opens files inside the folder you give it.
+
+```sh
+claude mcp add splog -- python /path/to/splog/mcp/splog_mcp.py --root /path/to/logs
+```
+
+See [docs/MCP.md](docs/MCP.md) for Claude Desktop and the options.
+
 ## Robustness
 
 - Every block carries CRC32C checksums. A trailer records the block count and total

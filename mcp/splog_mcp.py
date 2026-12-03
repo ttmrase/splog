@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""splog MCP server: lets an AI assistant (Claude Desktop, Claude Code, ...) read splog logs.
+
+It speaks the Model Context Protocol over stdio (newline-delimited JSON-RPC 2.0) and calls the
+splog executable for every request. Only the Python standard library is used (Python 3.8+).
+
+Tools
+  splog_list_files   list the files in the data folder
+  splog_info         file header only (instant)
+  splog_summary      overview of one log (health, detector, series, anomalies, stuck values, steps, notable blocks)
+  splog_compare      compare two logs
+  splog_zoom         exact raw values for a range (up to 2,000 points per call)
+  splog_encode       CSV/TSV/raw -> splog (only with --allow-write)
+
+Usage
+  python splog_mcp.py --root <data folder> [--splog <path to splog>] [--allow-write] [--lang en|ja]
+                      [--files a.splg,b.splg]
+
+Every file a tool names must be inside --root (default: the current folder). Paths are given relative
+to it; absolute paths inside it are accepted too. Paths outside it are refused, and the root itself is
+never shown to the model.
+
+Language of the tool descriptions and instructions: --lang, else SPLOG_LANG, else the locale
+(Japanese if it starts with "ja"), else English.
+
+splog_mcp.py — splog のログを AI アシスタント（Claude Desktop、Claude Code など）から読む MCP サーバー。
+標準入出力で MCP（1 行 1 メッセージの JSON-RPC 2.0）を話し、要求のたびに splog の実行ファイルを呼ぶ。
+Python の標準ライブラリだけを使う。ツールが扱うファイルは --root の中に限る。
+"""
+import argparse, fnmatch, json, locale, os, shutil, subprocess, sys, time
+
+VERSION = "0.1.0"
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
+MAX_ZOOM = 2000
+MAX_LIST = 500
+DATA_EXT = (".splg",)
+INPUT_EXT = (".csv", ".tsv", ".txt", ".dat", ".bin", ".raw", ".i16", ".u16", ".i32", ".f32", ".f64")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+# ------------------------------------------------------------------ language
+def pick_lang(cli):
+    for v in (cli, os.environ.get("SPLOG_LANG")):
+        if v:
+            return "ja" if v.lower().startswith("ja") else "en"
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(k)
+        if v:
+            return "ja" if v.lower().startswith("ja") else "en"
+    if os.name == "nt":
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x11:   # LANG_JAPANESE
+                return "ja"
+        except Exception:
+            pass
+    else:
+        try:
+            if (locale.getlocale()[0] or "").lower().startswith("ja"):
+                return "ja"
+        except Exception:
+            pass
+    return "en"
+
+
+# ------------------------------------------------------------------ tool definitions
+def T(lang, en, ja):
+    return ja if lang == "ja" else en
+
+
+def tool_defs(lang, files_enum=None, allow_write=False):
+    """files_enum: list of visible file names to put in the schema as an enum (None = free text)."""
+    def fparam(desc_en, desc_ja):
+        p = {"type": "string", "description": T(lang, desc_en, desc_ja)}
+        if files_enum is not None:
+            p["enum"] = sorted(files_enum)
+        return p
+    file_p = fparam("splog file, relative to the data folder (see splog_list_files)",
+                    "splog ファイル名（データのフォルダからの相対パス。splog_list_files で探せる）")
+    ro = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+    tools = [
+        {
+            "name": "splog_list_files",
+            "title": T(lang, "List splog files", "splog ファイルの一覧"),
+            "description": T(lang,
+                "Lists the splog files (.splg) in the data folder with their size and modification time. "
+                "With include_inputs=true it also lists CSV/TSV/raw files that splog_encode can convert. "
+                "pattern is a glob such as \"*temp*\" or \"2026/*.splg\".",
+                "データのフォルダにある splog ファイル（.splg）を、大きさ・更新日時と一緒に一覧する。"
+                "include_inputs=true なら、splog_encode で変換できる CSV/TSV/raw のファイルも出す。"
+                "pattern は \"*temp*\" や \"2026/*.splg\" のような glob。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": T(lang, "glob on the relative path (default *)", "相対パスに対する glob（既定 *）")},
+                    "include_inputs": {"type": "boolean", "description": T(lang, "also list CSV/TSV/raw inputs (default false)", "CSV/TSV/raw の入力も出す（既定 false）")},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "splog_info",
+            "title": T(lang, "File header", "ファイルヘッダ"),
+            "description": T(lang,
+                "Reads only the file header (instant, a few hundred tokens): format version, source type, unit, name, "
+                "time axis (start, period), detector settings, lossy-conversion record. Use it to see what a file is "
+                "before a summary. It does not check the blocks; health comes from splog_summary.",
+                "ファイルヘッダだけを読む（一瞬、数百トークン）。形式の版、元の型、単位、名前、時間軸（開始・周期）、"
+                "検出器の設定、値が変わる変換の記録が分かる。summary の前に中身を知りたいときに使う。"
+                "ブロックは検査しないので、健全性は splog_summary で見る。"),
+            "inputSchema": {"type": "object", "properties": {"file": file_p}, "required": ["file"], "additionalProperties": False},
+            "annotations": ro,
+        },
+        {
+            "name": "splog_summary",
+            "title": T(lang, "Overview of a log", "ログの全体像"),
+            "description": T(lang,
+                "Overview of one splog log (up to tens of millions of points). Stream A is not decompressed; only the block headers "
+                "and the anomaly stream B are read, so it is fast (about 40 ms for 10M points, about 3,500 tokens of output). "
+                "Returns (JSON): status / valid_samples / expected_samples / corrupt_blocks (health), detector (detector settings), "
+                "series (source type, unit, name, time_axis; values are real values in that unit), "
+                "global (mainline min/max/mean; mainline_min_index / mainline_max_index are the exact index where that value first appears "
+                "in the mainline; mainline_min_run / mainline_max_run are the run [start, end) and length containing that point where the same "
+                "value continues — a large length is the dropout or stuck run itself), "
+                "detected_anomalies: count and rate (overall anomaly rate), anomaly_rate_by_decile (anomaly rate of each tenth of the file = "
+                "anomalies in the part / points in the part; use this for increases and decreases), "
+                "anomaly_rate_by_decile_excluding_stuck (the same rate without points whose value is a stuck-value candidate; use this for "
+                "non-stuck anomalies such as spikes), anomaly_share_by_decile (fraction of all anomalies in each part; sums to 1, not a rate), "
+                "stuck_value_candidates (a value that appears many times: count, first_index / last_index, count_by_decile, "
+                "also_mainline_min_or_max = also the mainline min/max), "
+                "top_events (events with the largest |difference| from the block mean, excluding stuck-value events; the number excluded is "
+                "top_events_excluded_stuck_events). "
+                "step_candidates: index is the first point of the new level, jump = value[index] - value[index-1] (not the value at index), "
+                "level_shift = difference of the neighbouring block means, persistent = the level really changed. "
+                "notable_blocks: notable blocks with reasons (step-only blocks are left out because they duplicate step_candidates); "
+                "range_* / mean_* blocks carry min_index / max_index (first mainline point in that block with the min / max value). "
+                "With a time axis, positions also carry *_time (ISO 8601) and lengths duration_s. "
+                "Call this first.",
+                "1 本の splog ログ（最大数千万点）の全体像を返す。A ストリームは展開せず、ブロックヘッダと異常ストリーム B だけを読むので速い（1,000 万点で約 40 ms、出力は約 3,500 トークン）。"
+                "返り値（JSON）: status / valid_samples / expected_samples / corrupt_blocks（健全性）、detector（検出器の設定）、"
+                "series（元の型・単位・名前・時間軸 time_axis。値はその単位での実際の値）、"
+                "global（本線の min/max/mean。mainline_min_index / mainline_max_index はその値が本線で最初に現れる点の正確な index。mainline_min_run / mainline_max_run はその点を含み同じ値がそのまま続く区間 [start, end) と length で、length が大きければドロップアウトや張り付きの区間そのもの）、"
+                "detected_anomalies: count と rate（全体の異常率）、anomaly_rate_by_decile（全体を 10 等分した各区間の異常率 = 区間の異常件数 ÷ 区間の点数。区間ごとの増減はこれで見る）、"
+                "anomaly_rate_by_decile_excluding_stuck（同じ異常率から張り付き候補の値の点を除いたもの。スパイクなど張り付き以外の異常の増減はこれで見る）、"
+                "anomaly_share_by_decile（全異常のうち各区間に入る割合。合計 1 で、異常率ではない）、"
+                "stuck_value_candidates（何度も現れる同じ値。count、first_index / last_index、count_by_decile = 10 分位ごとの件数、also_mainline_min_or_max = 本線の min/max にも出ている）、"
+                "top_events（張り付き候補の値の事象を除いた、ブロック平均からの |差| が大きい事象。除いた数は top_events_excluded_stuck_events）。"
+                "step_candidates: index は新しい水準の最初の点、jump = value[index] − value[index−1]（index の点の値そのものではない）、level_shift = 前後のブロックの平均の差、persistent = 水準が本当に変わった。"
+                "notable_blocks: 理由付きの目立つブロック（step だけのブロックは step_candidates と重複するので出ない）。range_* / mean_* のブロックには min_index / max_index（そのブロックの本線で min / max の値が最初に現れる点）が付く。"
+                "時間軸があれば、位置に *_time（ISO 8601）、長さに duration_s が付く。"
+                "まず最初にこれを呼ぶ。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": file_p,
+                    "top_events": {"type": "integer", "description": T(lang, "number of events in top_events (1-50, usually 20)", "top_events に出す事象の数（1〜50、普通は 20）")},
+                    "merge_gap": {"type": "integer", "description": T(lang, "largest gap (points) at which anomalies count as one event; 0 = adjacent only (usually 0)", "異常点をひと塊とみなす最大の間隔（点）。0 は連続のみ（普通は 0）")},
+                },
+                "required": ["file", "top_events", "merge_gap"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "splog_compare",
+            "title": T(lang, "Compare two logs", "2 本のログの比較"),
+            "description": T(lang,
+                "Compares two logs (computes the equivalent of a summary for each and returns the differences; about 80 ms for 10M points, "
+                "about 1,000 tokens). Arrays are in [A, B] order. "
+                "Returns: health (status of both etc.), config_mismatch and config_diff (detector settings differ; if so, anomaly counts are not "
+                "directly comparable), detected_anomalies counts, rates, ratio and amplitude distribution, stuck_values (count and difference per "
+                "stuck-value candidate), delta_breakdown (breakdown of the count difference total = B - A: stuck_values = difference from stuck-value "
+                "candidates, other = from spikes etc.; use it to decide the main cause), changed_ranges (ranges [start, end) where B's anomaly count "
+                "differs significantly from A's, with counts, difference and rates; the unit is 8 blocks = 32,768 points, so edges are that precise), "
+                "position_bias (anomaly_rate_by_decile = anomaly rate per tenth, anomaly_share_by_decile = fraction of all anomalies), "
+                "mainline (mean/min/max with min_index / max_index), step counts. With a time axis, positions carry *_time.",
+                "2 本のログを比べる（それぞれの summary 相当を計算して差を返す。1,000 万点で約 80 ms、約 1,000 トークン）。配列は [A, B] の順。"
+                "返り値: health（両方の status など）、config_mismatch と config_diff（検出器設定の違い。違えば異常件数は直接比べられない）、"
+                "detected_anomalies の件数・率・比・振幅分布、stuck_values（張り付き候補ごとの件数と差）、"
+                "delta_breakdown（異常件数の差 total = B − A の内訳: stuck_values = 張り付き候補の値による差、other = それ以外のスパイク等による差。どちらが主因かはこれで判断する）、"
+                "changed_ranges（B の異常件数が A と有意に違う区間 [start, end) と、その区間の件数・差・異常率。8 ブロック = 32,768 点単位なので境界の精度もその程度）、"
+                "position_bias（anomaly_rate_by_decile = 10 分位ごとの異常率、anomaly_share_by_decile = 全異常のうちの割合）、"
+                "mainline（mean/min/max と min_index / max_index）、ステップ件数。時間軸があれば、位置に *_time が付く。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_a": fparam("first splog file (A)", "1 本目の splog ファイル（A）"),
+                    "file_b": fparam("second splog file (B)", "2 本目の splog ファイル（B）"),
+                    "strict": {"type": "boolean", "description": T(lang, "true: stop without comparing if the settings differ (usually false)", "true なら設定が違うとき比較せずに止める（普通は false）")},
+                },
+                "required": ["file_a", "file_b", "strict"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "splog_zoom",
+            "title": T(lang, "Raw values of a range", "範囲の生データ"),
+            "description": T(lang,
+                f"Decodes the raw data of the half-open range [start, start+count) bit-exactly (up to {MAX_ZOOM} points per call, about 2 ms). "
+                "Rows are [index, value, is_anomaly] ([index, value, bits, is_anomaly] for float files; is_anomaly=1 means the detector put the point "
+                "in B). Values are real values (see series.unit). If the range touches a corrupt block, no rows are returned for that part and "
+                "corrupt_blocks gives the reason. With a time axis, start_time and the rule for row times are included. "
+                "Always confirm here the indexes and values your claims rest on. 20-200 points around an index from the summary "
+                "(mainline_min_index etc.) is enough (about 500 tokens per 100 points).",
+                f"生データを半開区間 [start, start+count) だけビット単位で正確に復元して返す（1 回 {MAX_ZOOM} 点まで、約 2 ms）。"
+                "行は [index, value, is_anomaly]（float のファイルは [index, value, bits, is_anomaly]。is_anomaly=1 は検出器が B に入れた点）。値は実際の値（単位は series.unit）。破損ブロックに掛かると、その部分の行は返らず corrupt_blocks に理由が出る。"
+                "時間軸があれば start_time と行の時刻の決まりも返る。"
+                "主張の根拠となる index と値は必ずここで確かめる。summary の index（mainline_min_index など）を中心に 20〜200 点で十分（100 点で約 500 トークン）。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": file_p,
+                    "start": {"type": "integer", "description": T(lang, "first index (0-based)", "先頭の index（0 始まり）")},
+                    "count": {"type": "integer", "description": T(lang, f"number of points (1-{MAX_ZOOM})", f"点数（1〜{MAX_ZOOM}）")},
+                },
+                "required": ["file", "start", "count"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+    ]
+    if allow_write:
+        tools.append({
+            "name": "splog_encode",
+            "title": T(lang, "Convert to splog", "splog に変換"),
+            "description": T(lang,
+                "Converts a CSV/TSV (or raw binary) file in the data folder into a new splog file. The delimiter, header, unit row and an "
+                "ISO 8601 time column are detected automatically; values are stored losslessly. Returns the encoder report. "
+                "If the conversion would change values (float64 -> float32, too many decimals), it refuses and says so; pass allow_lossy=true "
+                "only after the user agreed. Missing values are an error unless allow_missing=true. Existing files are not overwritten unless "
+                "overwrite=true.",
+                "データのフォルダにある CSV/TSV（または raw のバイナリ）を、新しい splog ファイルに変換する。区切り・見出し・単位の行・ISO 8601 の時刻の列は自動で判定し、値は無損失で格納する。返り値はエンコーダの報告。"
+                "値が変わる変換（float64 → float32、桁の多い小数）になる場合は、変換せずにそう返す。allow_lossy=true はユーザーが同意したときだけ付ける。"
+                "欠損値は allow_missing=true でなければエラー。既にあるファイルは overwrite=true でなければ上書きしない。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": {"type": "string", "description": T(lang, "input file, relative to the data folder", "入力ファイル（データのフォルダからの相対パス）")},
+                    "output": {"type": "string", "description": T(lang, "new .splg file, relative to the data folder", "作る .splg ファイル（データのフォルダからの相対パス）")},
+                    "column": {"type": "string", "description": T(lang, "value column: name or 1-based number (default: first numeric column)", "値の列: 名前か 1 始まりの番号（既定: 最初の数値の列）")},
+                    "time_column": {"type": "string", "description": T(lang, "time column: name or number (default: automatic)", "時刻の列: 名前か番号（既定: 自動）")},
+                    "period": {"type": "string", "description": T(lang, "sampling period such as 300s, 5min, 360Hz (default: from the time column)", "周期。300s, 5min, 360Hz など（既定: 時刻の列から）")},
+                    "start": {"type": "string", "description": T(lang, "start time, ISO 8601", "開始時刻（ISO 8601）")},
+                    "unit": {"type": "string", "description": T(lang, "unit of the values", "値の単位")},
+                    "name": {"type": "string", "description": T(lang, "series name", "系列の名前")},
+                    "type": {"type": "string", "enum": ["i32", "f32", "i16", "u16", "f64"], "description": T(lang, "value type for raw binary input", "raw のバイナリ入力の型")},
+                    "allow_lossy": {"type": "boolean", "description": T(lang, "accept changed values (only with the user's consent)", "値が変わってもよい（ユーザーの同意があるときだけ）")},
+                    "allow_missing": {"type": "boolean", "description": T(lang, "store missing values as NaN", "欠損値を NaN として格納する")},
+                    "overwrite": {"type": "boolean", "description": T(lang, "overwrite an existing output file", "既にある出力ファイルを上書きする")},
+                },
+                "required": ["input", "output"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        })
+    return tools
+
+
+# ------------------------------------------------------------------ server
+class ToolError(Exception):
+    pass
+
+
+class Server:
+    def __init__(self, splog, root, lang, allow_write=False, only=None, timeout=300):
+        self.splog = splog
+        self.root = os.path.realpath(root)
+        self.lang = lang
+        self.allow_write = allow_write
+        self.only = sorted(set(only)) if only else None
+        self.timeout = timeout
+        self.instructions = self._read_instructions()
+
+    def _read_instructions(self):
+        p = os.path.join(HERE, f"instructions.{self.lang}.md")
+        try:
+            with open(p, encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _t(self, en, ja):
+        return T(self.lang, en, ja)
+
+    # ---- paths
+    def rel(self, path):
+        return os.path.relpath(path, self.root).replace(os.sep, "/")
+
+    def resolve(self, name, must_exist=True, check_only=True):
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError(self._t("a file name is required", "ファイル名が要ります"))
+        name = name.strip()
+        p = name if os.path.isabs(name) else os.path.join(self.root, name)
+        real = os.path.realpath(p)
+        try:
+            inside = os.path.normcase(os.path.commonpath([real, self.root])) == os.path.normcase(self.root) and real != self.root
+        except ValueError:   # different drives on Windows
+            inside = False
+        if not inside:
+            raise ToolError(self._t(f"'{name}' is outside the data folder; only files inside it can be used",
+                                    f"'{name}' はデータのフォルダの外です。フォルダの中のファイルだけを使えます"))
+        if check_only and self.only is not None and self.rel(real) not in self.only:
+            raise ToolError(self._t(f"unknown file '{name}'. available: {self.only}", f"知らないファイルです: '{name}'。使えるのは {self.only}"))
+        if must_exist and not os.path.isfile(real):
+            hint = self._t("use splog_list_files to see the files", "splog_list_files でファイルを確かめてください")
+            raise ToolError(self._t(f"file not found: '{name}' ({hint})", f"ファイルがありません: '{name}'（{hint}）"))
+        return real
+
+    def visible_files(self, include_inputs=False, pattern="*"):
+        exts = DATA_EXT + (INPUT_EXT if include_inputs else ())
+        out, more = [], False
+        if self.only is not None:
+            cands = [os.path.join(self.root, f) for f in self.only]
+        else:
+            cands = []
+            for d, dirs, files in os.walk(self.root):
+                dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+                for f in sorted(files):
+                    cands.append(os.path.join(d, f))
+                if len(cands) > 20 * MAX_LIST:
+                    more = True
+                    break
+        for p in cands:
+            r = self.rel(p)
+            if not r.lower().endswith(exts) or not fnmatch.fnmatch(r, pattern) or not os.path.isfile(p):
+                continue
+            if len(out) >= MAX_LIST:
+                more = True
+                break
+            st = os.stat(p)
+            out.append({"file": r, "bytes": st.st_size,
+                        "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(st.st_mtime))})
+        return out, more
+
+    # ---- running splog
+    def run(self, args):
+        env = dict(os.environ, SPLOG_LANG=self.lang)
+        t0 = time.perf_counter()
+        try:
+            p = subprocess.run([self.splog, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=self.timeout, env=env)
+        except FileNotFoundError:
+            raise ToolError(self._t(f"splog executable not found: {self.splog}", f"splog の実行ファイルがありません: {self.splog}"))
+        except subprocess.TimeoutExpired:
+            raise ToolError(self._t(f"splog took longer than {self.timeout} s", f"splog が {self.timeout} 秒で終わりませんでした"))
+        ms = (time.perf_counter() - t0) * 1000
+        return p.returncode, p.stdout.decode("utf-8", "replace").strip(), p.stderr.decode("utf-8", "replace").strip(), ms
+
+    def hide_root(self, text):
+        """Removes the data folder's absolute path from tool output (also in its JSON-escaped form)."""
+        for base in {self.root, os.path.abspath(self.root)}:
+            for sep in ("/", os.sep):
+                pre = base + sep
+                text = text.replace(pre, "")
+                text = text.replace(json.dumps(pre)[1:-1], "")
+        return text
+
+    # ---- tools
+    def call(self, name, a):
+        """Returns (text, is_error)."""
+        a = a or {}
+        if not isinstance(a, dict):
+            raise ToolError("arguments must be an object")
+        if name == "splog_list_files":
+            pat = a.get("pattern") or "*"
+            files, more = self.visible_files(bool(a.get("include_inputs")), pat)
+            res = {"files": files, "count": len(files)}
+            if more:
+                res["truncated"] = True
+                res["note"] = self._t(f"only the first {MAX_LIST} matches; narrow pattern", f"先頭の {MAX_LIST} 件だけ。pattern で絞ってください")
+            return json.dumps(res, ensure_ascii=False), False
+        if name == "splog_info":
+            args = ["info", self.resolve(a.get("file"))]
+        elif name == "splog_summary":
+            te = max(1, min(50, int(a.get("top_events", 20))))
+            mg = max(0, min(100000, int(a.get("merge_gap", 0))))
+            args = ["summary", self.resolve(a.get("file")), "--top-events", str(te), "--merge-gap", str(mg)]
+        elif name == "splog_compare":
+            args = ["compare", self.resolve(a.get("file_a")), self.resolve(a.get("file_b"))]
+            if a.get("strict"):
+                args.append("--strict")
+        elif name == "splog_zoom":
+            try:
+                st, cnt = int(a.get("start")), int(a.get("count"))
+            except (TypeError, ValueError):
+                raise ToolError("start and count must be integers")
+            if st < 0 or cnt < 1 or cnt > MAX_ZOOM:
+                raise ToolError(f"start must be >= 0 and count must be 1..{MAX_ZOOM} (got start={st}, count={cnt}). Zoom into a smaller window.")
+            args = ["zoom", self.resolve(a.get("file")), "--start", str(st), "--count", str(cnt)]
+        elif name == "splog_encode" and self.allow_write:
+            return self.encode(a)
+        else:
+            raise ToolError(f"unknown tool {name}")
+        rc, out, err, ms = self.run(args)
+        # exit code 1 (truncated/corrupt) and 3 (compare --strict mismatch) still print JSON; only 2 is an error
+        if rc == 2 or not out:
+            raise ToolError(self.hide_root(f"splog failed (rc={rc}): {err[:500]}"))
+        return self.hide_root(out), False
+
+    def encode(self, a):
+        src = self.resolve(a.get("input"))
+        outn = a.get("output")
+        if not isinstance(outn, str) or not outn.strip().lower().endswith(".splg"):
+            raise ToolError(self._t("output must be a .splg file name", "output は .splg のファイル名にしてください"))
+        dst = self.resolve(outn, must_exist=False, check_only=False)
+        if os.path.exists(dst) and not a.get("overwrite"):
+            raise ToolError(self._t(f"'{outn}' already exists; pass overwrite=true to replace it", f"'{outn}' は既にあります。上書きするなら overwrite=true を付けてください"))
+        if os.path.normcase(dst) == os.path.normcase(src):
+            raise ToolError(self._t("input and output are the same file", "入力と出力が同じファイルです"))
+        if not os.path.isdir(os.path.dirname(dst)):
+            raise ToolError(self._t("the output folder does not exist", "出力先のフォルダがありません"))
+        args = ["encode", src, dst]
+        for k, opt in (("column", "--column"), ("time_column", "--time-column"), ("period", "--period"), ("start", "--start"),
+                       ("unit", "--unit"), ("name", "--name"), ("type", "--type")):
+            v = a.get(k)
+            if v not in (None, ""):
+                args += [opt, str(v)]
+        if a.get("type"):
+            args += ["--format", "raw"]
+        for k, opt in (("allow_lossy", "--allow-lossy"), ("allow_missing", "--allow-missing")):
+            if a.get(k):
+                args.append(opt)
+        rc, out, err, ms = self.run(args)
+        text = self.hide_root("\n".join(x for x in (out, err) if x))
+        if rc != 0:
+            return text or f"splog encode failed (rc={rc})", True
+        if self.only is not None:
+            self.only = sorted(set(self.only) | {self.rel(dst)})
+        return text, False
+
+    # ---- prompts
+    def prompts(self):
+        return [{
+            "name": "splog_investigate",
+            "title": self._t("Investigate a log", "ログを調べる"),
+            "description": self._t("Find anomalies, failures and damaged parts in one or two splog logs, with evidence.",
+                                   "1〜2 本の splog ログから、異常・故障の前兆・壊れた箇所を根拠つきで探す。"),
+            "arguments": [
+                {"name": "files", "description": self._t("file name(s), comma-separated", "ファイル名（カンマ区切り）"), "required": True},
+                {"name": "question", "description": self._t("what to find out (optional)", "知りたいこと（任意）"), "required": False},
+            ],
+        }]
+
+    def get_prompt(self, name, args):
+        if name != "splog_investigate":
+            raise KeyError(name)
+        files = (args or {}).get("files") or ""
+        q = (args or {}).get("question") or self._t(
+            "Find where anomalies or signs of failure appear, what is happening, and the raw data that supports it. Report file health too.",
+            "異常や故障の前兆が出ている区間と、起きている現象を特定し、根拠となる生データの範囲を示してください。ファイルの健全性も報告してください。")
+        text = self.instructions + "\n\n---\n\n" + self._t(f"Files: {files}\n\n{q}", f"対象のファイル: {files}\n\n{q}")
+        return {"description": self.prompts()[0]["description"],
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+
+    # ---- JSON-RPC
+    def handle(self, msg):
+        """Returns a response dict, or None for notifications."""
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+            if isinstance(msg, dict) and "id" in msg and "method" not in msg:
+                return None   # a response to something we never sent; ignore
+            return err_resp(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
+        mid, method, params = msg.get("id"), msg["method"], msg.get("params") or {}
+        is_note = "id" not in msg
+        try:
+            if method == "initialize":
+                req = params.get("protocolVersion")
+                ver = req if req in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+                res = {"protocolVersion": ver,
+                       "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False}},
+                       "serverInfo": {"name": "splog", "title": "splog", "version": VERSION}}
+                if self.instructions:
+                    res["instructions"] = self.instructions
+            elif method == "ping":
+                res = {}
+            elif method == "tools/list":
+                enum = None
+                if self.only is not None:
+                    enum = self.only
+                res = {"tools": tool_defs(self.lang, enum, self.allow_write)}
+            elif method == "tools/call":
+                name = params.get("name")
+                try:
+                    text, is_err = self.call(name, params.get("arguments") or {})
+                except ToolError as e:
+                    text, is_err = f"error: {e}", True
+                except (TypeError, ValueError) as e:
+                    text, is_err = f"error: bad arguments: {e}", True
+                res = {"content": [{"type": "text", "text": text}], "isError": is_err}
+            elif method == "prompts/list":
+                res = {"prompts": self.prompts()}
+            elif method == "prompts/get":
+                try:
+                    res = self.get_prompt(params.get("name"), params.get("arguments"))
+                except KeyError:
+                    return None if is_note else err_resp(mid, -32602, f"unknown prompt: {params.get('name')}")
+            elif method == "resources/list":
+                res = {"resources": []}
+            elif method == "resources/templates/list":
+                res = {"resourceTemplates": []}
+            elif method.startswith("notifications/"):
+                return None
+            else:
+                return None if is_note else err_resp(mid, -32601, f"Method not found: {method}")
+        except Exception as e:   # never let one bad request kill the server
+            return None if is_note else err_resp(mid, -32603, f"Internal error: {type(e).__name__}: {e}")
+        return None if is_note else {"jsonrpc": "2.0", "id": mid, "result": res}
+
+    def serve(self, inp, out):
+        for line in inp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
+            except (ValueError, UnicodeDecodeError):
+                send(out, err_resp(None, -32700, "Parse error"))
+                continue
+            if isinstance(msg, list):   # JSON-RPC batch (allowed by protocol 2025-03-26)
+                rs = [r for r in (self.handle(m) for m in msg) if r is not None]
+                if rs:
+                    send(out, rs)
+            else:
+                r = self.handle(msg)
+                if r is not None:
+                    send(out, r)
+
+
+def err_resp(mid, code, message):
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+
+
+def send(out, obj):
+    out.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
+    out.flush()
+
+
+def find_splog(cli):
+    if cli:
+        return cli
+    if os.environ.get("SPLOG_BIN"):
+        return os.environ["SPLOG_BIN"]
+    exe = "splog.exe" if os.name == "nt" else "splog"
+    for d in (HERE, os.path.join(HERE, ".."), os.path.join(HERE, "..", "build"), os.path.join(HERE, "..", "build", "Release"), os.path.join(HERE, "..", "bin")):
+        p = os.path.join(d, exe)
+        if os.path.isfile(p):
+            return os.path.abspath(p)
+    return shutil.which("splog") or exe
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="splog MCP server (stdio)")
+    ap.add_argument("--root", default=os.environ.get("SPLOG_MCP_ROOT", os.getcwd()), help="data folder (default: current folder)")
+    ap.add_argument("--splog", default=None, help="path to the splog executable (default: SPLOG_BIN, next to this script, ../build, PATH)")
+    ap.add_argument("--allow-write", action="store_true", help="enable splog_encode (writes new .splg files inside --root)")
+    ap.add_argument("--lang", choices=["en", "ja"], default=None, help="language of descriptions and instructions")
+    ap.add_argument("--files", default=None, help="comma-separated file names (relative to --root); only these are visible")
+    ap.add_argument("--timeout", type=int, default=300, help="seconds per splog call")
+    a = ap.parse_args(argv)
+    if not os.path.isdir(a.root):
+        sys.stderr.write(f"splog_mcp: --root is not a folder: {a.root}\n")
+        return 2
+    only = [f.strip().replace("\\", "/") for f in a.files.split(",") if f.strip()] if a.files else None
+    srv = Server(find_splog(a.splog), a.root, pick_lang(a.lang), a.allow_write, only, a.timeout)
+    sys.stderr.write(f"splog_mcp {VERSION}: root={srv.root} splog={srv.splog} lang={srv.lang} write={'on' if a.allow_write else 'off'}\n")
+    sys.stderr.flush()
+    try:
+        srv.serve(sys.stdin.buffer, sys.stdout.buffer)
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

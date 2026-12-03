@@ -42,6 +42,16 @@ splog decode 温度ログ.splg --out 戻し.csv          # CSV の文字列と�
 
 詳しくは [docs/CLI.md](docs/CLI.md)（JSON の項目）と [docs/FORMAT.md](docs/FORMAT.md)（ファイル形式）を見てください。
 
+## AI アシスタントから使う（MCP）
+
+`mcp/splog_mcp.py` は MCP サーバーです。Claude Desktop や Claude Code などの MCP クライアントから、splog のログを直接調べられます。まず全体像を見て、必要な箇所だけ正確な値を読む、という使い方になります。Python のファイル 1 つで、ほかのパッケージは要りません。既定では読むだけで、指定したフォルダの中のファイルしか開きません。
+
+```sh
+claude mcp add splog -- python /path/to/splog/mcp/splog_mcp.py --root /path/to/logs
+```
+
+Claude Desktop の設定とオプションは [docs/MCP.md](docs/MCP.md) を見てください（`--lang ja` で説明文が日本語になります）。
+
 ## 制限
 
 - 1 ファイルに 1 系列です。
