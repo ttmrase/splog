@@ -1,14 +1,37 @@
 name: Release
 
+# Builds splog for Windows, Linux and macOS and publishes a GitHub release.
+# Triggers:
+#   - pushing a tag v*            -> release for that tag
+#   - pushing the branch release  -> tag v<project version from CMakeLists.txt> on that commit, then release
+# Release notes come from .github/release-notes/<tag>.md (GitHub's generated notes if that file is missing).
+
 on:
   push:
     tags: ["v*"]
+    branches: [release]
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"
+          else tag="v$(sed -n 's/^project(splog VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"; fi
+          [ "$tag" != v ] || { echo "no version in CMakeLists.txt"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release tag: $tag"
+
   build:
+    needs: version
     strategy:
       matrix:
         include:
@@ -26,9 +49,12 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          d=splog-${GITHUB_REF_NAME}-${{ matrix.name }}
+          d=splog-${{ needs.version.outputs.tag }}-${{ matrix.name }}
           mkdir "$d"
           if [ -f build/Release/splog.exe ]; then cp build/Release/splog.exe "$d/"; else cp build/splog "$d/"; fi
+          "$d"/splog* version
+          "$d"/splog* encode examples/temperature.csv smoke.splg --quiet
+          "$d"/splog* summary smoke.splg > /dev/null
           cp LICENSE THIRD_PARTY_NOTICES.md README.md README.ja.md "$d/"
           mkdir -p "$d/mcp" && cp mcp/splog_mcp.py mcp/instructions.en.md mcp/instructions.ja.md docs/MCP.md "$d/mcp/"
           if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$d.zip" "$d" > /dev/null; else tar czf "$d.tar.gz" "$d"; fi
@@ -38,9 +64,10 @@ jobs:
           path: splog-*.*z*
 
   publish:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -48,4 +75,10 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --draft
+          TAG: ${{ needs.version.outputs.tag }}
+        shell: bash
+        run: |
+          (cd dist && sha256sum splog-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          notes=".github/release-notes/$TAG.md"
+          if [ -f "$notes" ]; then n=(--notes-file "$notes"); else n=(--generate-notes); fi
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "splog $TAG" "${n[@]}"
