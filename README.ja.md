@@ -38,6 +38,7 @@ splog decode 温度ログ.splg --out 戻し.csv          # CSV の文字列と�
 - **時間軸:** 時刻の列から、開始時刻と周期（間隔の中央値）を求めます。`--start` や `--period 5min|360Hz` で指定もできます。時刻の飛びは、その点の実際の時刻を最大 4 箇所まで記録します。そのため、表示する時刻はずれません。
 - 位置はすべて 0 始まりの index で、区間は半開区間 `[start, end)` です。時間軸があれば、`*_time` と `duration_s` も出します。
 - Windows でも、日本語や空白を含むパスを扱えます。
+- **メッセージの言語:** エラーや報告のメッセージは、既定では英語です。環境変数 `SPLOG_LANG=ja` を設定すると日本語になります。`SPLOG_LANG` が無いときは、ロケール（`LC_ALL` / `LC_MESSAGES` / `LANG` が `ja` で始まる、または Windows の表示言語が日本語）から決めます。`SPLOG_LANG=en` で英語に固定できます。JSON の出力は言語によらず同じです。
 
 詳しくは [docs/CLI.md](docs/CLI.md)（JSON の項目）と [docs/FORMAT.md](docs/FORMAT.md)（ファイル形式）を見てください。
 

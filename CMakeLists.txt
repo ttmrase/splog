@@ -96,7 +96,7 @@ if(SPLOG_TESTS)
              $<TARGET_FILE:splog-cli> $<TARGET_FILE:splog_enc> "${SPLOG_DATA}" "${CMAKE_CURRENT_BINARY_DIR}/clitest")
     add_test(NAME single_tool COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_single.py"
              $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/singletest")
-    # PYTHONUTF8: Windows のコンソール（cp1252 など）でも日本語の表示で落ちないように
+    # PYTHONUTF8: so Japanese output does not crash on a Windows console (cp1252 etc.)
     set_tests_properties(encode_cli cli_json single_tool PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "PYTHONUTF8=1;PYTHONIOENCODING=utf-8")
   endif()
 endif()

@@ -1,3 +1,27 @@
+// splog_enc - converts a time series into a splog file (format v4 by default)
+//
+//   splog_enc <in|-> <out|-> [options]      (also available as "splog encode")
+//
+// Input format (--format; default csv for .csv/.tsv/.txt, raw otherwise)
+//   raw ... little-endian numbers. --type i32|f32|i16|u16|f64 (default i32; --f32 equals --type f32)
+//   csv ... delimiter detected (tab, comma, semicolon). Line 1 is a header if it is not numeric. Lines starting with '#' are ignored
+//         --column NAME|N       value column (N starts at 1; default: first numeric column other than the time column)
+//         --time-column NAME|N  time column (ISO 8601 or Unix time; default: an ISO 8601 column if there is one)
+//         --time-unit s|ms|us|ns   unit of Unix time (default s). --no-time disables the automatic time column
+//         --delimiter ,|tab|;  --header / --no-header
+//         --decimal auto|float  auto: store "integer x 10^-d" losslessly if decimals have <= 9 digits and fit int32 (default)
+//                               float: store as float32 (needs --allow-lossy if any value changes)
+//         --allow-missing  store empty / NaN / NA as NaN (as float32)
+// Conversions that change values (float64 -> float32, decimal -> float32) are refused by default. With --allow-lossy
+// they are allowed, and the file records how many points changed and the largest absolute error.
+// Time axis: start time and period (median interval) come from the time column. --start ISO8601 and
+// --period 300s|5min|360Hz set or override them.
+// Other: --unit U, --name NAME, --k K, --adaptive, --level L, --version V (1-4, default 4), --quiet
+// Exit codes: 0 ok, 2 usage / IO / parse error, 3 refused because values would change
+// Messages: English by default, Japanese with SPLOG_LANG=ja or a Japanese locale.
+// Input is assumed little-endian (Windows / Linux / macOS on x86-64 / ARM64).
+//
+// (日本語)
 // splog_enc — 時系列を splog ファイル（既定は形式 v4）に変換する
 //
 //   splog_enc <入力|-> <出力|-> [オプション]
@@ -17,6 +41,7 @@
 // 時間軸: 時刻列から開始時刻と周期（間隔の中央値）を求める。--start ISO8601、--period 300s|5min|360Hz で指定・上書き
 // その他: --unit 単位、--name 系列名、--k K、--adaptive、--level L、--version V（1〜4、既定 4）、--quiet
 // 終了コード: 0 成功、2 使い方・入出力・読み取りの誤り、3 値が変わるため変換しなかった
+// メッセージ: 既定は英語。SPLOG_LANG=ja か日本語のロケールで日本語になる。
 // 入力はリトルエンディアンを前提とする（x86-64 / ARM64 の Windows・Linux・macOS）。
 #include "splog.hpp"
 #include "splog_io.hpp"
@@ -42,8 +67,12 @@ static void usage() {
                "       [--header|--no-header] [--decimal auto|float] [--allow-missing] [--allow-lossy]\n"
                "       [--start ISO8601] [--period 300s|5min|360Hz] [--unit U] [--name NAME]\n"
                "       [--k K] [--adaptive] [--level L] [--version 1|2|3|4] [--quiet]\n"
-               "exit: 0 ok, 2 usage/IO/parse error, 3 refused because values would change (use --allow-lossy)\n");
+               "%s", TR("exit: 0 ok, 2 usage/IO/parse error, 3 refused because values would change (use --allow-lossy)\n",
+                       "終了コード: 0 成功、2 使い方・入出力・読み取りの誤り、3 値が変わるため変換しなかった（--allow-lossy で許可）\n"));
 }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
 [[noreturn]] static void die(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt);
   std::fprintf(stderr, "splog_enc: ");
@@ -56,16 +85,16 @@ static void usage() {
 struct Args {
   std::string in, out, format, type = "i32", column, time_column, time_unit = "s", delimiter, decimal = "auto";
   std::string start, period, unit, name;
-  int header = -1;   // -1 自動, 0 なし, 1 あり
+  int header = -1;   // -1 auto, 0 none, 1 present
   bool no_time = false, allow_missing = false, allow_lossy = false, quiet = false;
   EncConfig cfg;
 };
 
-// ------------------------------------------------------------------ 入力の読み込み
+// ------------------------------------------------------------------ reading input
 static FILE* open_in(const std::string& p) {
   if (p == "-") { splog_platform::set_binary_stdin(); return stdin; }
   FILE* f = splog_platform::u8fopen(p, "rb");
-  if (!f) die("入力を開けません: %s", p.c_str());
+  if (!f) die(TR("cannot open input: %s", "入力を開けません: %s"), p.c_str());
   return f;
 }
 static std::string read_all(const std::string& p) {
@@ -74,7 +103,7 @@ static std::string read_all(const std::string& p) {
   static char buf[1 << 16];
   size_t r;
   while ((r = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, r);
-  if (std::ferror(f)) die("入力の読み込みに失敗しました: %s", p.c_str());
+  if (std::ferror(f)) die(TR("failed to read input: %s", "入力の読み込みに失敗しました: %s"), p.c_str());
   if (f != stdin) std::fclose(f);
   return s;
 }
@@ -82,7 +111,7 @@ static std::string read_all(const std::string& p) {
 // ------------------------------------------------------------------ CSV
 static inline bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r'; }
 
-// 1 行をフィールドに分ける（引用符 "..." と "" に対応）。フィールドは (先頭, 長さ) で返す
+// Splits a line into fields (handles quotes "..." and ""). Fields are returned as (start, length)
 static void split_line(const std::string& s, size_t b, size_t e, char delim, std::vector<std::pair<size_t, size_t>>& f, uint64_t line) {
   f.clear();
   size_t i = b;
@@ -90,11 +119,11 @@ static void split_line(const std::string& s, size_t b, size_t e, char delim, std
     size_t fs = i;
     while (fs < e && s[fs] == ' ') ++fs;
     size_t vb, ve;
-    if (fs < e && (s[fs] == '"' || s[fs] == '\'')) {   // "..."（"" で " を表す）と '...'（PhysioNet の書き出しなど）
+    if (fs < e && (s[fs] == '"' || s[fs] == '\'')) {   // "..." ("" stands for ") and '...' (e.g. PhysioNet exports)
       const char q = s[fs];
       size_t j = fs + 1;
       for (;;) {
-        if (j >= e) die("行 %" PRIu64 ": 引用符が閉じていません（改行を含むフィールドは未対応）", line);
+        if (j >= e) die(TR("line %" PRIu64 ": unclosed quote (fields containing line breaks are not supported)", "行 %" PRIu64 ": 引用符が閉じていません（改行を含むフィールドは未対応）"), line);
         if (s[j] == q) { if (q == '"' && j + 1 < e && s[j + 1] == '"') { j += 2; continue; } break; }
         ++j;
       }
@@ -110,7 +139,7 @@ static void split_line(const std::string& s, size_t b, size_t e, char delim, std
     while (vb < ve && is_space(s[vb])) ++vb;
     f.emplace_back(vb, ve - vb);
     if (delim == 0 || i >= e) break;
-    ++i;   // 区切り文字を飛ばす
+    ++i;   // skip the delimiter
   }
 }
 static std::string field_str(const std::string& s, size_t off, size_t len) {
@@ -124,7 +153,7 @@ static bool is_missing_token(const char* p, size_t n) {
   for (const char* t : toks) if (std::strlen(t) == n && std::memcmp(t, p, n) == 0) return true;
   return false;
 }
-// 小数点のカンマ（"23,4"）は、区切りがカンマ以外のときだけ受け付ける
+// A decimal comma ("23,4") is accepted only when the delimiter is not a comma
 static bool to_number_text(const char* p, size_t n, char delim, char* buf, size_t cap, size_t& m) {
   if (n + 1 > cap) return false;
   int commas = 0, dots = 0;
@@ -143,7 +172,7 @@ static bool looks_number(const char* p, size_t n, char delim) {
   Dec d;
   if (splog_io::parse_decimal(b, m, d)) return true;
   if (is_inf_text(b)) return true;
-  // 有効桁が 18 桁を超える数値など（float で扱う）
+  // e.g. numbers with more than 18 significant digits (handled as float)
   char* e; std::strtod(b, &e);
   bool digits_only = true;
   for (size_t k = 0; k < m; ++k) if (!std::strchr("0123456789+-.eE", b[k])) digits_only = false;
@@ -154,8 +183,8 @@ static bool looks_time(const char* p, size_t n) {
   return splog_io::parse_iso(p, n, ns, naive, off);
 }
 
-// CSV の行を順に読む。コメント行は飛ばす。空行は、データの前と末尾では飛ばし、データの途中では
-// 「全フィールドが空の行」（＝欠損値）として返す（黙って飛ばすと、それより後ろの位置がずれるため）。
+// Reads CSV lines in order, skipping comment lines. Blank lines are skipped before and after the data; inside the data
+// they are returned as "a row whose fields are all empty" (= missing), because skipping them silently would shift later positions.
 struct LineReader {
   const std::string* s = nullptr;
   size_t pos = 0; uint64_t lineno = 0;
@@ -163,7 +192,7 @@ struct LineReader {
   uint64_t blank_pending = 0; size_t blank_b = 0;
   bool next(size_t& b, size_t& e) {
     const std::string& t = *s;
-    if (blank_pending) { --blank_pending; b = e = blank_b; return true; }   // 溜めた空行を 1 つ返す
+    if (blank_pending) { --blank_pending; b = e = blank_b; return true; }   // return one pending blank line
     uint64_t blanks = 0;
     while (pos < t.size()) {
       size_t nl = t.find('\n', pos);
@@ -174,25 +203,25 @@ struct LineReader {
       while (k < e && is_space(t[k])) ++k;
       if (k < e && t[k] == '#') continue;
       if (k == e) { if (in_data) ++blanks; continue; }
-      if (blanks) {   // データ行の前に空行があった: 空行を先に返し、この行は次に読み直す
+      if (blanks) {   // blank lines before a data row: return them first and re-read this row next
         pos = b; --lineno;
         blank_pending = blanks - 1; blank_b = b;
         e = b;
       }
       return true;
     }
-    return false;   // 末尾の空行は捨てる
+    return false;   // trailing blank lines are dropped
   }
 };
 
-// 列の配置（scan_csv が決める）と、データ行を先頭から順に読む for_each
+// Column layout (decided by scan_csv) and for_each, which reads the data rows from the start
 struct CsvData {
   std::string val_name, time_name, val_unit;
   char delim = 0;
   bool time_is_iso = false;
   size_t vcol = SIZE_MAX, tcol = SIZE_MAX;
-  LineReader start;   // 最初のデータ行の直前の状態
-  // f(値の先頭, 長さ, 時刻の先頭, 長さ, 行番号)。時刻の列がなければ時刻は (nullptr, 0)
+  LineReader start;   // state just before the first data row
+  // f(value start, length, time start, length, line number). Without a time column, the time is (nullptr, 0)
   template <class F> void for_each(const std::string& s, F&& f) const {
     LineReader r = start;
     std::vector<std::pair<size_t, size_t>> ff;
@@ -200,11 +229,11 @@ struct CsvData {
     const size_t need = std::max(vcol, tcol == SIZE_MAX ? size_t(0) : tcol);
     while (r.next(b, e)) {
       split_line(s, b, e, delim, ff, r.lineno);
-      if (ff.size() == 1 && ff[0].second == 0) {   // データの途中の空行: 全フィールドが空
+      if (ff.size() == 1 && ff[0].second == 0) {   // blank line inside the data: every field is empty
         f(s.data() + b, size_t(0), tcol == SIZE_MAX ? nullptr : s.data() + b, size_t(0), r.lineno);
         continue;
       }
-      if (ff.size() <= need) die("行 %" PRIu64 ": 列が足りません（%zu 列、必要 %zu 列）", r.lineno, ff.size(), need + 1);
+      if (ff.size() <= need) die(TR("line %" PRIu64 ": too few columns (%zu, need %zu)", "行 %" PRIu64 ": 列が足りません（%zu 列、必要 %zu 列）"), r.lineno, ff.size(), need + 1);
       f(s.data() + ff[vcol].first, ff[vcol].second, tcol == SIZE_MAX ? nullptr : s.data() + ff[tcol].first,
         tcol == SIZE_MAX ? size_t(0) : ff[tcol].second, r.lineno);
     }
@@ -217,7 +246,7 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
   LineReader rd; rd.s = &s;
   if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF && static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) rd.pos = 3;   // BOM
   size_t b, e;
-  if (!rd.next(b, e)) die("CSV にデータ行がありません");
+  if (!rd.next(b, e)) die("%s", TR("the CSV has no data rows", "CSV にデータ行がありません"));
   char delim;
   if (!A.delimiter.empty()) delim = (A.delimiter == "tab" || A.delimiter == "\\t") ? '\t' : A.delimiter[0];
   else {
@@ -228,7 +257,7 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
   out.delim = delim;
   std::vector<std::pair<size_t, size_t>> f, f2;
   split_line(s, b, e, delim, f, rd.lineno);
-  // 見出しの判定: 数値・時刻・欠損のどれでもないフィールドが 1 つでもあれば見出し
+  // Header detection: a header if any field is neither a number, a time nor a missing value
   bool header;
   if (A.header >= 0) header = A.header == 1;
   else {
@@ -241,10 +270,10 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
   std::vector<std::string> names;
   if (header) {
     for (auto& x : f) names.push_back(field_str(s, x.first, x.second));
-    if (!rd.next(b, e)) die("見出しの後にデータ行がありません");
+    if (!rd.next(b, e)) die("%s", TR("no data rows after the header", "見出しの後にデータ行がありません"));
   }
   split_line(s, b, e, delim, f2, rd.lineno);
-  // 見出しの次に、数値も時刻も無い行があれば単位の行とみなす（例: 'hh:mm:ss.mmm','mV'）
+  // A row after the header with neither numbers nor times is taken as a unit row (e.g. 'hh:mm:ss.mmm','mV')
   std::vector<std::string> units;
   if (header) {
     bool unit_row = true;
@@ -254,11 +283,11 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
     }
     if (unit_row) {
       for (auto& x : f2) units.push_back(field_str(s, x.first, x.second));
-      if (!rd.next(b, e)) die("単位の行の後にデータ行がありません");
+      if (!rd.next(b, e)) die("%s", TR("no data rows after the unit row", "単位の行の後にデータ行がありません"));
       split_line(s, b, e, delim, f2, rd.lineno);
     }
   }
-  // データの最初の行（いま読んだ行）の先頭から読み直せるようにする。ここから先の空行は欠損として数える
+  // Allow re-reading from the start of the first data row (the row just read). Blank lines from here on count as missing
   out.start.s = &s; out.start.pos = b; out.start.lineno = rd.lineno - 1; out.start.in_data = true;
   const size_t ncol = f2.size();
   auto col_index = [&](const std::string& spec, const char* what) -> size_t {
@@ -267,27 +296,27 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
     if (*endp == 0 && v >= 1 && v <= ncol) return v - 1;
     std::string all;
     for (size_t k = 0; k < names.size(); ++k) { all += k ? ", " : ""; all += names[k]; }
-    die("%s「%s」が見つかりません（列数 %zu%s%s）", what, spec.c_str(), ncol, names.empty() ? "" : "、見出し: ", all.c_str());
+    die(TR("%s \"%s\" not found (%zu columns%s%s)", "%s「%s」が見つかりません（列数 %zu%s%s）"), what, spec.c_str(), ncol, names.empty() ? "" : TR("; header: ", "、見出し: "), all.c_str());
   };
   size_t tcol = SIZE_MAX, vcol = SIZE_MAX;
-  if (!A.time_column.empty()) tcol = col_index(A.time_column, "時刻の列");
+  if (!A.time_column.empty()) tcol = col_index(A.time_column, TR("time column", "時刻の列"));
   else if (!A.no_time)
     for (size_t k = 0; k < ncol; ++k) if (looks_time(s.data() + f2[k].first, f2[k].second)) { tcol = k; break; }
-  if (!A.column.empty()) vcol = col_index(A.column, "値の列");
+  if (!A.column.empty()) vcol = col_index(A.column, TR("value column", "値の列"));
   else {
     std::vector<size_t> numeric;
     for (size_t k = 0; k < ncol; ++k)
       if (k != tcol && looks_number(s.data() + f2[k].first, f2[k].second, delim)) numeric.push_back(k);
-    if (numeric.empty()) die("数値の列が見つかりません。--column で指定してください");
+    if (numeric.empty()) die("%s", TR("no numeric column found; choose one with --column", "数値の列が見つかりません。--column で指定してください"));
     vcol = numeric[0];
     if (numeric.size() > 1 && !A.quiet) {
       std::string others;
       for (size_t k = 1; k < numeric.size(); ++k) { others += k > 1 ? ", " : ""; others += names.empty() ? std::to_string(numeric[k] + 1) : names[numeric[k]]; }
-      std::fprintf(stderr, "注意: 値の列は %s を使います（他の数値の列: %s）。--column で選べます\n",
+      std::fprintf(stderr, TR("note: using column %s for values (other numeric columns: %s); choose with --column\n", "注意: 値の列は %s を使います（他の数値の列: %s）。--column で選べます\n"),
                    names.empty() ? std::to_string(vcol + 1).c_str() : names[vcol].c_str(), others.c_str());
     }
   }
-  if (vcol == tcol) die("値の列と時刻の列が同じです");
+  if (vcol == tcol) die("%s", TR("the value column and the time column are the same", "値の列と時刻の列が同じです"));
   if (!names.empty()) { out.val_name = names[vcol]; if (tcol != SIZE_MAX) out.time_name = names[tcol]; }
   if (vcol < units.size()) out.val_unit = units[vcol];
   out.time_is_iso = tcol != SIZE_MAX && looks_time(s.data() + f2[tcol].first, f2[tcol].second);
@@ -295,7 +324,7 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
   return out;
 }
 
-// ------------------------------------------------------------------ 値の変換
+// ------------------------------------------------------------------ value conversion
 struct Values {
   std::vector<uint32_t> raw;
   DType dt = DType::I32;
@@ -305,15 +334,15 @@ struct Values {
 };
 static uint32_t f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 
-// 行ごとの中間データを持たず、CSV の本文を数回なめる（1,000 万行でも本文 ＋ 値 4 B/行 ＋ 時刻 16 B/行で済む）
+// No per-row intermediate data; the CSV text is scanned a few times (10M rows need only text + 4 B/row values + 16 B/row times)
 static Values convert_csv_values(const std::string& s, const CsvData& c, const Args& A) {
   Values V;
   V.meta.src = SrcType::Text;
   char buf[128]; size_t m;
   auto bad = [&](const char* p, size_t len, uint64_t line) {
-    die("行 %" PRIu64 ": 数値として読めません: \"%s\"", line, quote_field(p, len).c_str());
+    die(TR("line %" PRIu64 ": not a number: \"%s\"", "行 %" PRIu64 ": 数値として読めません: \"%s\""), line, quote_field(p, len).c_str());
   };
-  // 1 回目: 点数、欠損、整数経路が使えるか（全部が 10 進で、小数の桁 d ≤ 9）
+  // pass 1: point count, missing values, whether the integer path works (all decimal, fraction digits d <= 9)
   uint64_t n = 0, first_miss = 0;
   bool all_dec = true;
   int d = 0;
@@ -327,11 +356,11 @@ static Values convert_csv_values(const std::string& s, const CsvData& c, const A
     }
     d = std::max(d, -x.exp);
   });
-  if (n == 0) die("CSV にデータ行がありません");
+  if (n == 0) die("%s", TR("the CSV has no data rows", "CSV にデータ行がありません"));
   if (V.missing && !A.allow_missing)
-    die("欠損値（空欄・NaN・NA など）が %" PRIu64 " 点あります（最初は行 %" PRIu64 "）。--allow-missing で NaN として格納できます（float32 になります）", V.missing, first_miss);
+    die(TR("%" PRIu64 " missing values (empty, NaN, NA, ...), first at line %" PRIu64 "; --allow-missing stores them as NaN (as float32)", "欠損値（空欄・NaN・NA など）が %" PRIu64 " 点あります（最初は行 %" PRIu64 "）。--allow-missing で NaN として格納できます（float32 になります）"), V.missing, first_miss);
   V.raw.resize(n);
-  // 2 回目: 整数 × 10^-d（無損失）。int32 に収まらない値があれば float へ
+  // pass 2: integer x 10^-d (lossless). Falls back to float if a value does not fit int32
   bool int_ok = A.decimal == "auto" && V.missing == 0 && all_dec && d <= 9;
   if (int_ok) {
     size_t i = 0;
@@ -345,7 +374,7 @@ static Values convert_csv_values(const std::string& s, const CsvData& c, const A
     });
   }
   if (int_ok) { V.dt = DType::I32; V.meta.scale_exp = static_cast<int8_t>(-d); return V; }
-  // 3 回目: float32。最短表現が元の文字列と同じ値なら無損失とみなす（"0.5" "1.25e-3" など）
+  // pass 3: float32. Lossless if the shortest representation equals the original text ("0.5", "1.25e-3", ...)
   V.dt = DType::F32;
   V.meta.scale_exp = 0;
   size_t i = 0;
@@ -371,29 +400,29 @@ static Values convert_csv_values(const std::string& s, const CsvData& c, const A
   return V;
 }
 
-// ------------------------------------------------------------------ 時刻
+// ------------------------------------------------------------------ time
 struct TimeInfo {
   bool ok = false; int64_t start = 0; double period = 0; uint32_t irregular = 0, nonmono = 0;
   int64_t median = 0, first_irr_gap = 0; uint64_t first_irr = 0; bool naive = true; int offset = 0;
-  std::vector<std::pair<uint64_t, int64_t>> irr;   // ずれた間隔の後ろの点と、その実際の時刻（最初の 5 箇所）
+  std::vector<std::pair<uint64_t, int64_t>> irr;   // point after each irregular interval and its real time (first 5)
 };
 static TimeInfo convert_times(const std::string& s, const CsvData& c, const Args& A) {
   TimeInfo T;
   if (c.tcol == SIZE_MAX) return T;
   const int unit_shift = A.time_unit == "s" ? 9 : A.time_unit == "ms" ? 6 : A.time_unit == "us" ? 3 : A.time_unit == "ns" ? 0 : -1;
-  if (unit_shift < 0) die("--time-unit は s, ms, us, ns のどれかです");
+  if (unit_shift < 0) die("%s", TR("--time-unit must be s, ms, us or ns", "--time-unit は s, ms, us, ns のどれかです"));
   std::vector<int64_t> t;
   c.for_each(s, [&](const char*, size_t, const char* p, size_t len, uint64_t line) {
     int64_t v;
     if (c.time_is_iso) {
       bool naive; int off;
-      if (!splog_io::parse_iso(p, len, v, naive, off)) die("行 %" PRIu64 ": 時刻として読めません: \"%s\"", line, quote_field(p, len).c_str());
+      if (!splog_io::parse_iso(p, len, v, naive, off)) die(TR("line %" PRIu64 ": not a time: \"%s\"", "行 %" PRIu64 ": 時刻として読めません: \"%s\""), line, quote_field(p, len).c_str());
       if (t.empty()) { T.naive = naive; T.offset = off; }
     } else {
       Dec d;
-      if (!splog_io::parse_decimal(p, len, d)) die("行 %" PRIu64 ": Unix 時刻として読めません: \"%s\"", line, quote_field(p, len).c_str());
+      if (!splog_io::parse_decimal(p, len, d)) die(TR("line %" PRIu64 ": not a Unix time: \"%s\"", "行 %" PRIu64 ": Unix 時刻として読めません: \"%s\""), line, quote_field(p, len).c_str());
       const int k = d.exp + unit_shift;
-      if (k >= 0) { if (!splog_io::mul_pow10(d.mant, k, v)) die("行 %" PRIu64 ": 時刻が大きすぎます", line); }
+      if (k >= 0) { if (!splog_io::mul_pow10(d.mant, k, v)) die(TR("line %" PRIu64 ": time is too large", "行 %" PRIu64 ": 時刻が大きすぎます"), line); }
       else { v = d.mant; for (int j = 0; j < -k && v != 0; ++j) v /= 10; }
       if (t.empty()) { T.naive = false; T.offset = 0; }
     }
@@ -409,7 +438,7 @@ static TimeInfo convert_times(const std::string& s, const CsvData& c, const Args
     std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2, tmp.end());
     T.median = tmp[tmp.size() / 2];
     std::vector<int64_t>().swap(tmp);
-    if (T.median <= 0) die("時刻が増えていません（間隔の中央値 %" PRId64 " ns）。行の順番を確かめてください", T.median);
+    if (T.median <= 0) die(TR("time does not increase (median interval %" PRId64 " ns); check the row order", "時刻が増えていません（間隔の中央値 %" PRId64 " ns）。行の順番を確かめてください"), T.median);
     T.period = double(T.median) / 1e9;
     for (size_t i = 1; i < n; ++i) {
       const int64_t x = t[i] - t[i - 1];
@@ -423,18 +452,18 @@ static TimeInfo convert_times(const std::string& s, const CsvData& c, const Args
   return T;
 }
 
-// ------------------------------------------------------------------ 出力
+// ------------------------------------------------------------------ output
 struct FileOut { FILE* f; };
 static bool write_cb(void* u, const void* p, size_t n) { return std::fwrite(p, 1, n, static_cast<FileOut*>(u)->f) == n; }
 
 #ifdef SPLOG_EMBED
-int splog_enc_main(int argc, char** argv) {   // 単体ツール splog の encode（argv[0] は "encode"）
+int splog_enc_main(int argc, char** argv) {   // encode of the single tool splog (argv[0] is "encode")
 #else
 int main(int argc0, char** argv0) {
-  splog_platform::Args ua; splog_platform::utf8_args(argc0, argv0, ua);   // Windows でも引数を UTF-8 で
+  splog_platform::Args ua; splog_platform::utf8_args(argc0, argv0, ua);   // Windows: arguments as UTF-8
   int argc = ua.argc; char** argv = ua.argv;
 #endif
-  splog_platform::set_console_utf8();   // 日本語のメッセージ（UTF-8）をコンソールで読めるように
+  splog_platform::set_console_utf8();   // so UTF-8 messages read correctly on the console
   Args A;
   std::vector<std::string> pos;
   for (int i = 1; i < argc; ++i) {
@@ -467,18 +496,18 @@ int main(int argc0, char** argv0) {
   }
   if (pos.size() != 2) { usage(); return 2; }
   A.in = pos[0]; A.out = pos[1];
-  if (A.cfg.version < 1 || A.cfg.version > 4) die("--version は 1〜4 です");
+  if (A.cfg.version < 1 || A.cfg.version > 4) die("%s", TR("--version must be 1 to 4", "--version は 1〜4 です"));
   if (A.cfg.version == 1) A.cfg.checksum = false;
-  if (A.decimal != "auto" && A.decimal != "float") die("--decimal は auto か float です");
+  if (A.decimal != "auto" && A.decimal != "float") die("%s", TR("--decimal must be auto or float", "--decimal は auto か float です"));
   if (A.format.empty()) {
     std::string lo = A.in;
     for (auto& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     auto ends = [&](const char* x) { size_t k = std::strlen(x); return lo.size() >= k && lo.compare(lo.size() - k, k, x) == 0; };
     A.format = (ends(".csv") || ends(".tsv") || ends(".txt") || (A.in == "-" && (!A.column.empty() || !A.time_column.empty()))) ? "csv" : "raw";
   }
-  if (A.format != "csv" && A.format != "raw") die("--format は raw か csv です");
+  if (A.format != "csv" && A.format != "raw") die("%s", TR("--format must be raw or csv", "--format は raw か csv です"));
 
-  // ---- 値を用意する（i32/f32/i16/u16 の raw は逐次、それ以外はメモリに読む）
+  // ---- prepare the values (raw i32/f32/i16/u16 are streamed, the rest is read into memory)
   Values V;
   TimeInfo T;
   bool streaming = false;
@@ -490,7 +519,7 @@ int main(int argc0, char** argv0) {
     T = convert_times(text, c, A);
     if (A.name.empty()) A.name = c.val_name;
     if (A.unit.empty()) A.unit = c.val_unit;
-    if (A.unit.empty() && !c.val_name.empty()) {   // 見出しの "温度[°C]" "temp (degC)" から単位を拾う
+    if (A.unit.empty() && !c.val_name.empty()) {   // take the unit from headers such as "温度[°C]" or "temp (degC)"
       const std::string& h = c.val_name;
       const size_t L = h.size();
       const char close = h[L - 1], open = close == ']' ? '[' : close == ')' ? '(' : 0;
@@ -507,7 +536,7 @@ int main(int argc0, char** argv0) {
     else if (A.type == "f64") {
       V.dt = DType::F32; V.meta.src = SrcType::F64;
       std::string text = read_all(A.in);
-      if (text.size() % 8) die("float64 の入力の長さ（%zu B）が 8 の倍数ではありません", text.size());
+      if (text.size() % 8) die(TR("float64 input length (%zu B) is not a multiple of 8", "float64 の入力の長さ（%zu B）が 8 の倍数ではありません"), text.size());
       const size_t n = text.size() / 8;
       V.raw.resize(n);
       for (size_t i = 0; i < n; ++i) {
@@ -521,17 +550,19 @@ int main(int argc0, char** argv0) {
         }
       }
       V.meta.lossy = V.meta.lossy_count > 0;
-    } else die("--type は i32, f32, i16, u16, f64 のどれかです");
+    } else die("%s", TR("--type must be i32, f32, i16, u16 or f64", "--type は i32, f32, i16, u16, f64 のどれかです"));
   }
   if (V.meta.lossy && !A.allow_lossy) {
     std::fprintf(stderr,
-                 "splog_enc: %" PRIu32 " 点は float32 に入れると値が変わります（例: %s%" PRIu64 " の %s → %s、最大の絶対誤差 %.3g）。\n"
-                 "  変換しませんでした。値が変わってよければ --allow-lossy を付けてください（変わった点の数と最大誤差をファイルに記録します）。\n",
-                 V.meta.lossy_count, A.format == "csv" ? "行 " : "index ", V.first_lossy_line, V.first_lossy_text.c_str(),
+                 TR("splog_enc: %" PRIu32 " values would change when stored as float32 (e.g. %s%" PRIu64 ": %s -> %s; largest absolute error %.3g).\n"
+                    "  Nothing was written. If changed values are acceptable, add --allow-lossy (the file then records how many changed and the largest error).\n",
+                    "splog_enc: %" PRIu32 " 点は float32 に入れると値が変わります（例: %s%" PRIu64 " の %s → %s、最大の絶対誤差 %.3g）。\n"
+                    "  変換しませんでした。値が変わってよければ --allow-lossy を付けてください（変わった点の数と最大誤差をファイルに記録します）。\n"),
+                 V.meta.lossy_count, A.format == "csv" ? TR("line ", "行 ") : "index ", V.first_lossy_line, V.first_lossy_text.c_str(),
                  V.first_lossy_stored.c_str(), V.meta.max_abs_error);
     return 3;
   }
-  // ---- 時間軸
+  // ---- time axis
   SeriesMeta& M = V.meta;
   if (T.ok) {
     M.has_start = true; M.start_unix_ns = T.start; M.tz_naive = T.naive; M.tz_offset_min = static_cast<int16_t>(T.offset);
@@ -544,17 +575,17 @@ int main(int argc0, char** argv0) {
   }
   if (!A.start.empty()) {
     int64_t ns; bool naive; int off;
-    if (!splog_io::parse_iso(A.start.c_str(), A.start.size(), ns, naive, off)) die("--start を ISO 8601 として読めません: %s", A.start.c_str());
+    if (!splog_io::parse_iso(A.start.c_str(), A.start.size(), ns, naive, off)) die(TR("--start is not ISO 8601: %s", "--start を ISO 8601 として読めません: %s"), A.start.c_str());
     M.has_start = true; M.start_unix_ns = ns; M.tz_naive = naive; M.tz_offset_min = static_cast<int16_t>(off);
   }
   if (!A.period.empty()) {
     double p;
-    if (!splog_io::parse_period(A.period, p)) die("--period を読めません: %s（例: 300s, 5min, 360Hz, 2.5ms）", A.period.c_str());
+    if (!splog_io::parse_period(A.period, p)) die(TR("cannot read --period: %s (e.g. 300s, 5min, 360Hz, 2.5ms)", "--period を読めません: %s（例: 300s, 5min, 360Hz, 2.5ms）"), A.period.c_str());
     M.has_period = true; M.period_s = p;
   }
-  if (A.unit.size() > 23) die("--unit は 23 バイトまでです");
+  if (A.unit.size() > 23) die("%s", TR("--unit is limited to 23 bytes", "--unit は 23 バイトまでです"));
   std::snprintf(M.unit, sizeof M.unit, "%s", A.unit.c_str());
-  if (A.name.size() > 63) {   // UTF-8 の文字の途中で切らない
+  if (A.name.size() > 63) {   // do not cut in the middle of a UTF-8 character
     size_t k = 63;
     while (k > 0 && (static_cast<unsigned char>(A.name[k]) & 0xC0) == 0x80) --k;
     A.name.resize(k);
@@ -563,25 +594,25 @@ int main(int argc0, char** argv0) {
   A.cfg.sep.dtype = V.dt;
   A.cfg.meta = M;
 
-  // ---- 書き出し（一時ファイルに書いてから名前を変える）
+  // ---- write (to a temporary file, then rename)
   FileOut fo{nullptr};
   std::string tmp;
-  // 通常のファイル（または新規）だけ「一時ファイル → 名前変更」にする。/dev/null や名前付きパイプなどには直接書く
+  // Only regular (or new) files use "temporary file -> rename". /dev/null, named pipes etc. are written directly
   const bool direct = A.out != "-" && splog_platform::u8is_special(A.out);
   if (direct) {
     fo.f = splog_platform::u8fopen(A.out, "wb");
-    if (!fo.f) die("出力を開けません: %s", A.out.c_str());
+    if (!fo.f) die(TR("cannot open output: %s", "出力を開けません: %s"), A.out.c_str());
   } else if (A.out == "-") {
     splog_platform::set_binary_stdout();
     fo.f = stdout;
   } else {
     tmp = A.out + ".tmp";
     fo.f = splog_platform::u8fopen(tmp, "wb");
-    if (!fo.f) die("出力を作れません: %s", tmp.c_str());
+    if (!fo.f) die(TR("cannot create output: %s", "出力を作れません: %s"), tmp.c_str());
   }
   std::vector<uint64_t> ws(Encoder::zstd_workspace_size(A.cfg.level) / 8 + 1);
   static Encoder enc;
-  if (!enc.init(A.cfg, ws.data(), ws.size() * 8, Writer{write_cb, &fo})) die("エンコーダの初期化に失敗しました");
+  if (!enc.init(A.cfg, ws.data(), ws.size() * 8, Writer{write_cb, &fo})) die("%s", TR("encoder initialization failed", "エンコーダの初期化に失敗しました"));
   uint64_t npts = 0;
   if (streaming) {
     FILE* in = open_in(A.in);
@@ -606,8 +637,8 @@ int main(int argc0, char** argv0) {
       if (carry) std::memmove(buf, buf + cnt * in_width, carry);
       if (r == 0) break;
     }
-    if (std::ferror(in)) die("入力の読み込みに失敗しました");
-    if (carry) die("入力の長さが %d B の倍数ではありません（末尾 %zu B が余りました）", in_width, carry);
+    if (std::ferror(in)) die("%s", TR("failed to read input", "入力の読み込みに失敗しました"));
+    if (carry) die(TR("input length is not a multiple of %d B (%zu trailing bytes)", "入力の長さが %d B の倍数ではありません（末尾 %zu B が余りました）"), in_width, carry);
     if (in != stdin) std::fclose(in);
   } else {
     enc.push(V.raw.data(), V.raw.size());
@@ -615,39 +646,40 @@ int main(int argc0, char** argv0) {
   }
   bool ok = enc.finish();
   if (direct) {
-    if (!(std::fclose(fo.f) == 0 && ok)) die("書き出しに失敗しました: %s", A.out.c_str());
+    if (!(std::fclose(fo.f) == 0 && ok)) die(TR("write failed: %s", "書き出しに失敗しました: %s"), A.out.c_str());
   } else if (fo.f != stdout) {
     ok = std::fclose(fo.f) == 0 && ok;
-    if (!ok) { splog_platform::u8remove(tmp); die("書き出しに失敗しました: %s", A.out.c_str()); }
-    if (!splog_platform::u8replace(tmp, A.out)) { splog_platform::u8remove(tmp); die("名前を変えられません: %s → %s", tmp.c_str(), A.out.c_str()); }
+    if (!ok) { splog_platform::u8remove(tmp); die(TR("write failed: %s", "書き出しに失敗しました: %s"), A.out.c_str()); }
+    if (!splog_platform::u8replace(tmp, A.out)) { splog_platform::u8remove(tmp); die(TR("cannot rename %s -> %s", "名前を変えられません: %s → %s"), tmp.c_str(), A.out.c_str()); }
   } else {
     std::fflush(stdout);
-    if (!ok) die("書き出しに失敗しました");
+    if (!ok) die("%s", TR("write failed", "書き出しに失敗しました"));
   }
-  // ---- 報告（出力が標準出力なら標準エラーへ）
+  // ---- report (to stderr if the output is stdout)
   if (A.quiet) return 0;
   FILE* rep = A.out == "-" ? stderr : stdout;
   std::fprintf(rep, "%" PRIu64 " points, %llu anomalies, %llu bytes\n", npts, static_cast<unsigned long long>(enc.anomalies()),
                static_cast<unsigned long long>(enc.bytes_written()));
   static const char* srcn[] = {"unknown", "i32", "f32", "i16", "u16", "f64", "text"};
-  std::fprintf(rep, "  格納: %s（元: %s", V.dt == DType::F32 ? "float32" : "int32", srcn[static_cast<int>(M.src)]);
-  if (M.scale_exp) std::fprintf(rep, "、値 = 整数 × 10^%d", M.scale_exp);
-  if (M.lossy) std::fprintf(rep, "、値が変わった点 %" PRIu32 "、最大の絶対誤差 %.3g", M.lossy_count, M.max_abs_error);
-  else std::fprintf(rep, "、無損失");
-  std::fprintf(rep, "）\n");
+  std::fprintf(rep, TR("  stored: %s (source: %s", "  格納: %s（元: %s"), V.dt == DType::F32 ? "float32" : "int32", srcn[static_cast<int>(M.src)]);
+  if (M.scale_exp) std::fprintf(rep, TR(", value = integer x 10^%d", "、値 = 整数 × 10^%d"), M.scale_exp);
+  if (M.lossy) std::fprintf(rep, TR(", %" PRIu32 " values changed, largest absolute error %.3g", "、値が変わった点 %" PRIu32 "、最大の絶対誤差 %.3g"), M.lossy_count, M.max_abs_error);
+  else std::fprintf(rep, "%s", TR(", lossless", "、無損失"));
+  std::fprintf(rep, "%s", TR(")\n", "）\n"));
   if (M.has_start || M.has_period) {
-    std::fprintf(rep, "  時間軸:");
-    if (M.has_start) std::fprintf(rep, " 開始 %s", splog_io::format_iso(M.start_unix_ns, M.tz_offset_min, M.tz_naive, splog_io::frac_digits_for(M.period_s, M.start_unix_ns)).c_str());
-    if (M.has_period) std::fprintf(rep, " 周期 %s", splog_io::describe_period(M.period_s).c_str());
+    std::fprintf(rep, "%s", TR("  time axis:", "  時間軸:"));
+    if (M.has_start) std::fprintf(rep, TR(" start %s", " 開始 %s"), splog_io::format_iso(M.start_unix_ns, M.tz_offset_min, M.tz_naive, splog_io::frac_digits_for(M.period_s, M.start_unix_ns)).c_str());
+    if (M.has_period) std::fprintf(rep, TR(" period %s", " 周期 %s"), splog_io::describe_period(M.period_s).c_str());
     std::fprintf(rep, "\n");
   }
   if (T.ok && T.irregular) {
-    std::fprintf(rep, "  注意: 時刻の間隔が周期から 1%% 以上ずれた箇所が %" PRIu32 " あります（最初は index %" PRIu64 " の直前で、間隔 %+.6g 秒%s）。\n",
-                 T.irregular, T.first_irr, double(T.first_irr_gap) / 1e9, T.nonmono ? "。時刻が戻る箇所があります" : "");
+    std::fprintf(rep, TR("  note: %" PRIu32 " intervals differ from the period by 1%% or more (first just before index %" PRIu64 ", interval %+.6g s%s).\n",
+                         "  注意: 時刻の間隔が周期から 1%% 以上ずれた箇所が %" PRIu32 " あります（最初は index %" PRIu64 " の直前で、間隔 %+.6g 秒%s）。\n"),
+                 T.irregular, T.first_irr, double(T.first_irr_gap) / 1e9, T.nonmono ? TR("; time goes backwards somewhere", "。時刻が戻る箇所があります") : "");
     if (M.first_irregular == 0)
-      std::fprintf(rep, "        その箇所の実際の時刻をファイルに記録したので、CLI が示す時刻は正確です。\n");
+      std::fprintf(rep, "%s", TR("        The real times at those points are recorded in the file, so the times the CLI reports are exact.\n", "        その箇所の実際の時刻をファイルに記録したので、CLI が示す時刻は正確です。\n"));
     else
-      std::fprintf(rep, "        最初の %d 箇所は実際の時刻を記録しました。index %" PRIu64 " から先の時刻は「直前の記録 + 周期 × 点数」の近似です。\n",
+      std::fprintf(rep, TR("        The real times of the first %d are recorded. From index %" PRIu64 " on, times are approximate (last recorded time + period x points).\n", "        最初の %d 箇所は実際の時刻を記録しました。index %" PRIu64 " から先の時刻は「直前の記録 + 周期 × 点数」の近似です。\n"),
                    SeriesMeta::kAnchors, M.first_irregular);
   }
   return 0;

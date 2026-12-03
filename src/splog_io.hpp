@@ -1,3 +1,9 @@
+// splog_io.hpp - shared I/O helpers (used by the encoder and the CLI). Not part of the core, so allocation is fine.
+//   - reads decimal number text exactly as "integer mantissa x 10^exponent" (used to decide lossless decimal storage)
+//   - reads and writes times (ISO 8601 / Unix time) and periods ("300s", "360Hz", ...)
+// Uses no external libraries or OS-specific functions (strptime, timegm, ...), so results match on Windows/Linux/macOS.
+//
+// (日本語)
 // splog_io.hpp — 入出力の共通部品（エンコーダと CLI で共有）。コアではないので確保してよい。
 //   - 10 進の数値文字列を「整数の仮数 × 10^指数」として正確に読む（小数の無損失判定に使う）
 //   - 時刻（ISO 8601 / Unix 時刻）の読み書き、周期（"300s", "360Hz" など）の読み書き
@@ -12,9 +18,9 @@
 
 namespace splog_io {
 
-// ------------------------------------------------------------------ 10 進数
-// "[+-]digits[.digits][(e|E)[+-]digits]" を value = mant × 10^exp として読む。末尾の 0 は仮数から落とす
-// （"23.40" → 234 × 10^-1）。有効桁が 18 桁を超える・指数が大きすぎるときは false（float で扱う）。
+// ------------------------------------------------------------------ decimal numbers
+// Reads "[+-]digits[.digits][(e|E)[+-]digits]" as value = mant x 10^exp. Trailing zeros are dropped from the mantissa
+// ("23.40" -> 234 x 10^-1). Returns false if there are more than 18 significant digits or the exponent is too large (handled as float).
 struct Dec { int64_t mant = 0; int exp = 0; };
 inline bool parse_decimal(const char* s, size_t n, Dec& d) {
   size_t i = 0;
@@ -22,7 +28,7 @@ inline bool parse_decimal(const char* s, size_t n, Dec& d) {
   if (i < n && (s[i] == '+' || s[i] == '-')) { neg = s[i] == '-'; ++i; }
   uint64_t m = 0; int digits = 0, exp = 0; bool any = false;
   auto push = [&](int dg) -> bool {
-    if (m == 0 && dg == 0) return true;            // 先頭の 0 は桁に数えない
+    if (m == 0 && dg == 0) return true;            // leading zeros do not count as digits
     if (digits >= 18) return false;
     m = m * 10 + static_cast<uint64_t>(dg); ++digits;
     return true;
@@ -50,7 +56,7 @@ inline bool parse_decimal(const char* s, size_t n, Dec& d) {
   d.exp = exp;
   return true;
 }
-// mant × 10^k を int64 で正確に（k ≥ 0）。はみ出すなら false
+// mant x 10^k exactly in int64 (k >= 0). false on overflow
 inline bool mul_pow10(int64_t mant, int k, int64_t& out) {
   int64_t v = mant;
   for (int j = 0; j < k; ++j) {
@@ -60,7 +66,7 @@ inline bool mul_pow10(int64_t mant, int k, int64_t& out) {
   out = v;
   return true;
 }
-// 整数 raw × 10^sc（sc ≤ 0 は小数点を入れる、sc > 0 は 0 を足す）を正確な 10 進文字列に
+// integer raw x 10^sc (sc <= 0 inserts a decimal point, sc > 0 appends zeros) as an exact decimal string
 inline std::string scaled_int_str(int64_t raw, int sc) {
   char b[64];
   if (sc >= 0) {
@@ -81,7 +87,7 @@ inline std::string scaled_int_str(int64_t raw, int sc) {
   s += digits.substr(digits.size() - d);
   return s;
 }
-// float の最短表現（round-trip する最小の有効桁）
+// shortest representation of a float (fewest significant digits that round-trip)
 inline std::string shortest_float(float f) {
   char b[48];
   for (int p = 1; p <= 9; ++p) {
@@ -92,7 +98,7 @@ inline std::string shortest_float(float f) {
   return b;
 }
 
-// ------------------------------------------------------------------ 暦（proleptic Gregorian、Howard Hinnant の式）
+// ------------------------------------------------------------------ calendar (proleptic Gregorian, Howard Hinnant's formulas)
 inline int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
   y -= m <= 2;
   const int64_t era = (y >= 0 ? y : y - 399) / 400;
@@ -114,8 +120,8 @@ inline void civil_from_days(int64_t z, int64_t& y, unsigned& m, unsigned& d) {
   y += m <= 2;
 }
 
-// ISO 8601 風の時刻: "YYYY-MM-DD[(T| )HH:MM[:SS[.frac]]][Z|±HH[:]MM]"（区切りは - と / のどちらでもよい）。
-// 結果は UTC の Unix ns。時差の指定が無ければ naive=true（UTC とみなす）、offset_min は指定された時差。
+// ISO 8601-style time: "YYYY-MM-DD[(T| )HH:MM[:SS[.frac]]][Z|+-HH[:]MM]" (date separator may be - or /).
+// Result is Unix ns in UTC. Without a UTC offset, naive=true (treated as UTC); offset_min is the given offset.
 inline bool parse_iso(const char* s, size_t n, int64_t& unix_ns, bool& naive, int& offset_min) {
   size_t i = 0;
   auto num = [&](int w, int& v) -> bool {
@@ -161,7 +167,7 @@ inline bool parse_iso(const char* s, size_t n, int64_t& unix_ns, bool& naive, in
   unix_ns = sec * 1000000000LL + frac_ns;
   return true;
 }
-// Unix ns → "YYYY-MM-DDTHH:MM:SS[.fff…][Z|±HH:MM]"。frac_digits は 0/3/6/9。naive なら時差を付けない
+// Unix ns -> "YYYY-MM-DDTHH:MM:SS[.fff...][Z|+-HH:MM]". frac_digits is 0/3/6/9. No offset if naive
 inline std::string format_iso(int64_t unix_ns, int offset_min, bool naive, int frac_digits) {
   int64_t t = unix_ns + static_cast<int64_t>(offset_min) * 60 * 1000000000LL;
   int64_t sec = t >= 0 ? t / 1000000000LL : -((-t + 999999999LL) / 1000000000LL);
@@ -190,7 +196,7 @@ inline std::string format_iso(int64_t unix_ns, int offset_min, bool naive, int f
   return s;
 }
 
-// 周期: "300s" "5min" "1h" "2.5ms" "100us" "1d" "360Hz" "1kHz"（単位なしは秒）→ 秒
+// period: "300s" "5min" "1h" "2.5ms" "100us" "1d" "360Hz" "1kHz" (no unit = seconds) -> seconds
 inline bool parse_period(const std::string& t, double& sec) {
   char* e = nullptr;
   double v = std::strtod(t.c_str(), &e);
@@ -209,7 +215,7 @@ inline bool parse_period(const std::string& t, double& sec) {
   else return false;
   return true;
 }
-// 秒 → 読みやすい表記（"5 min", "2.77778 ms (360 Hz)" など。表示用）
+// seconds -> readable text ("5 min", "2.77778 ms (360 Hz)", ...; for display)
 inline std::string describe_period(double s) {
   char b[96];
   if (s >= 86400 && std::fmod(s, 86400) == 0) std::snprintf(b, sizeof b, "%g d", s / 86400);
@@ -223,7 +229,7 @@ inline std::string describe_period(double s) {
   }
   return b;
 }
-// 時刻の表示に要る小数の桁（周期と開始時刻の端数から 0/3/6/9 を選ぶ）
+// fraction digits needed to show times (chooses 0/3/6/9 from the period and the start time's fraction)
 inline int frac_digits_for(double period_s, int64_t start_ns) {
   auto need = [](int64_t ns) { ns %= 1000000000LL; if (ns < 0) ns = -ns; return ns == 0 ? 0 : ns % 1000000 == 0 ? 3 : ns % 1000 == 0 ? 6 : 9; };
   int d = need(start_ns);

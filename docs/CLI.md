@@ -22,6 +22,10 @@ Exit codes: 0 ok, 1 file truncated or corrupt (output is still written), 2 usage
 I/O error, 3 for `compare --strict` when the configs differ, or `encode` refusing a
 lossy conversion.
 
+Messages on stderr (and the `encode` report) are English by default and Japanese
+with `SPLOG_LANG=ja` or a Japanese locale; `SPLOG_LANG=en` forces English. JSON
+output never depends on the language.
+
 ## encode
 
 ```

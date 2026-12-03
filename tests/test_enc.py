@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""段階 1（形式 v4、入力の拡張、時間軸、decode）のテスト。
-使い方: python3 test_enc.py <splog_enc> <splog-cli> <作業ディレクトリ>
-必要: Python 3.8+、numpy。"""
+"""Tests for stage 1 (format v4, more input types, time axis, decode).
+Usage: python3 test_enc.py <splog_enc> <splog-cli> <work dir>
+Needs: Python 3.8+, numpy."""
 import json, os, random, struct, subprocess, sys
 from decimal import Decimal
 import numpy as np
+
+os.environ["SPLOG_LANG"] = "en"   # messages are checked in English; section 9 checks Japanese
 
 ENC, CLI, WORK = sys.argv[1:4]
 os.makedirs(WORK, exist_ok=True)
@@ -15,7 +17,7 @@ def check(c, msg):
     checks += 1
     if not c:
         fails += 1
-        print("FAIL", msg)   # 失敗はすべて表示する
+        print("FAIL", msg)   # print every failure
 
 def enc(*args, inp=None, rc=0):
     p = subprocess.run([ENC, *map(str, args)], input=inp, capture_output=True)
@@ -50,17 +52,17 @@ def signal(n, base=1000.0, noise=3.0):
     x[sp] += rng.choice([-1, 1], sp.sum()) * rng.uniform(50, 500, sp.sum()) * noise
     return x
 
-# ---------------------------------------------------------------- 1. raw の各型の往復（decode --format raw-src でバイト一致）
-print("[1] raw: i16 / u16 / i32 / f32 / f64 の往復")
+# ---------------------------------------------------------------- 1. raw round trip for each type (byte-identical via decode --format raw-src)
+print("[1] raw: i16 / u16 / i32 / f32 / f64 round trip")
 for n in (0, 1, 7, 4095, 4096, 4097, 50000):
     x = signal(n)
     for typ, arr in (("i16", np.clip(np.round(x - 1000), -32768, 32767).astype("<i2")),
                      ("u16", np.clip(np.round(x), 0, 65535).astype("<u2")),
                      ("i32", np.round(x * 1000).astype("<i4")),
                      ("f32", x.astype("<f4")),
-                     ("f64", x.astype("<f4").astype("<f8"))):          # float32 で表せる float64 は無損失
+                     ("f64", x.astype("<f4").astype("<f8"))):          # float64 values representable in float32 are lossless
         if n >= 3 and typ in ("i16", "u16"):
-            arr[0] = np.iinfo(arr.dtype).min; arr[1] = np.iinfo(arr.dtype).max   # 端の値
+            arr[0] = np.iinfo(arr.dtype).min; arr[1] = np.iinfo(arr.dtype).max   # edge values
         src = w(f"raw_{typ}_{n}.bin"); arr.tofile(src)
         dst = w(f"raw_{typ}_{n}.splg")
         enc(src, dst, "--type", typ, "--quiet")
@@ -72,19 +74,19 @@ for n in (0, 1, 7, 4095, 4096, 4097, 50000):
             se = s["series"]
             check(s["format_version"] == 4 and se["known"] and se["source_type"] == typ and se["lossless"] and se["scale_exp"] == 0
                   and se["time_axis"] is None and se["stored_as"] == ("f32" if typ in ("f32", "f64") else "i32"), f"series {typ} {se}")
-# 標準入力 → 標準出力
+# stdin -> stdout
 x = np.round(signal(9000)).astype("<i2")
 p = enc("-", "-", "--type", "i16", "--quiet", inp=x.tobytes())
 open(w("stdin.splg"), "wb").write(p.stdout)
 p = cli("decode", w("stdin.splg"), "--format", "raw-src")
 check(p.stdout == x.tobytes(), "stdin -> stdout roundtrip")
 check(js("summary", w("stdin.splg"))["series"]["source_type"] == "i16", "stdin series")
-# 長さが型の倍数でない
+# length not a multiple of the type size
 open(w("odd.bin"), "wb").write(b"\x01\x02\x03")
 enc(w("odd.bin"), w("odd.splg"), "--type", "i16", rc=2)
 
-# ---------------------------------------------------------------- 2. float64 の値が変わる場合
-print("[2] float64: 値が変わるなら拒否、--allow-lossy で記録")
+# ---------------------------------------------------------------- 2. float64 values that would change
+print("[2] float64: refuse if values change, record with --allow-lossy")
 x = signal(20000).astype("<f8")
 x[100] = 0.5; x[101] = float("nan"); x[102] = float("inf")
 x.tofile(w("f64.bin"))
@@ -104,8 +106,8 @@ cli("decode", w("f64.splg"), "--format", "raw-src", "--out", w("f64.back"))
 back = np.fromfile(w("f64.back"), dtype="<f8")
 check(np.array_equal(back, d, equal_nan=True), "f64 lossy decode = float32 values")
 
-# ---------------------------------------------------------------- 3. CSV: 小数を整数 × 10^-d で無損失に
-print("[3] CSV: 小数の無損失格納と decode")
+# ---------------------------------------------------------------- 3. CSV: decimals stored losslessly as integer x 10^-d
+print("[3] CSV: lossless decimal storage and decode")
 def dec_text(v, d):
     return f"{v:.{d}f}"
 cases = 0
@@ -114,7 +116,7 @@ for trial in range(40):
     d = random.randint(0, 6)
     vals = np.round(signal(n, base=random.choice([0, 25, 1000, -40]), noise=random.choice([0.01, 0.3, 5])), d)
     texts = [dec_text(v, d) for v in vals]
-    # 書き方の揺れ: 末尾の 0 を落とす・指数表記・+ 記号
+    # variations in notation: trailing zeros dropped, exponent form, + sign
     for i in range(0, n, 37):
         t = texts[i]
         if "." in t: t = t.rstrip("0").rstrip(".") or "0"
@@ -132,9 +134,9 @@ for trial in range(40):
         elif fmt == 1:
             fo.write("﻿# comment line\nidx\tvalue\r\n"); fo.writelines(f"{i}\t{t}\r\n" for i, t in enumerate(texts))
         elif fmt == 2:
-            fo.writelines(t + "\n" for t in texts)                                     # 見出しなし
+            fo.writelines(t + "\n" for t in texts)                                     # no header
         else:
-            fo.write('"id";"reading"\n'); fo.writelines(f'"{i}";"{t.replace(".", ",")}"\n' for i, t in enumerate(texts))   # セミコロン＋小数のカンマ
+            fo.write('"id";"reading"\n'); fo.writelines(f'"{i}";"{t.replace(".", ",")}"\n' for i, t in enumerate(texts))   # semicolons + decimal comma
     dst = w(f"csv3_{trial}.splg")
     col = ["--column", "value"] if fmt == 1 else (["--column", "2"] if fmt == 3 else [])
     enc(path, dst, *col, "--quiet")
@@ -147,7 +149,7 @@ for trial in range(40):
     ok = all(int(r[0]) == i and Decimal(r[1]) == Decimal(texts[i]) for i, r in enumerate(rows))
     check(ok, f"csv3 decode values {trial}")
     if n >= 4096:
-        # zoom の値も正確な小数、summary の本線 min/max はデータ中の値
+        # zoom values are exact decimals too; summary mainline min/max are values from the data
         z = js("zoom", dst, "--start", "100", "--count", "50")
         check(all(Decimal(str(r[1])) == Decimal(texts[r[0]]) for r in z["rows"]) and z.get("scale_exp", 0) == -exp_d, f"csv3 zoom {trial}")
         allv = {Decimal(t) for t in texts}
@@ -157,10 +159,10 @@ for trial in range(40):
         for e in s["detected_anomalies"]["top_events"][:5]:
             check(Decimal(str(e["peak"])) == Decimal(texts[e["peak_index"]]), f"csv3 peak exact {trial}")
     cases += 1
-print(f"  {cases} ケース")
+print(f"  {cases} cases")
 
-# ---------------------------------------------------------------- 4. CSV: float の経路
-print("[4] CSV: float32 の経路（桁が多い・桁が揃わない）")
+# ---------------------------------------------------------------- 4. CSV: the float path
+print("[4] CSV: the float32 path (many digits, uneven digits)")
 texts = [f"{v:.10f}" for v in signal(10000, base=70, noise=0.5)]
 open(w("f4.csv"), "w").write("t\n" + "\n".join(texts) + "\n")
 p = enc(w("f4.csv"), w("f4.splg"), rc=3)
@@ -172,7 +174,7 @@ se = js("summary", w("f4.splg"))["series"]
 check(se["stored_as"] == "f32" and not se["lossless"] and se["lossy_count"] == exp_lossy, f"float path lossy count {se.get('lossy_count')} vs {exp_lossy}")
 hdr, rows = decode_csv(w("f4.splg"))
 check(all(np.float32(float(r[1])) == f32[i] for i, r in enumerate(rows)), "float path decode = float32")
-# 最短表現で戻るなら無損失（1e-12 などは整数経路に入らないが float で正確に戻る）
+# lossless if the shortest representation round-trips (1e-12 etc. miss the integer path but come back exactly as float)
 texts = ["1e-12", "2.5e-12", "3E-11", "-7.25e-13", "0.5", "1.25e-10"] * 1000
 open(w("f4b.csv"), "w").write("\n".join(texts) + "\n")
 enc(w("f4b.csv"), w("f4b.splg"), "--quiet")
@@ -180,30 +182,30 @@ se = js("summary", w("f4b.splg"))["series"]
 check(se["stored_as"] == "f32" and se["lossless"], f"float path lossless {se}")
 hdr, rows = decode_csv(w("f4b.splg"))
 check(all(Decimal(r[1]) == Decimal(texts[i]) for i, r in enumerate(rows)), "float path shortest = text")
-# --decimal float で整数経路を使わない
+# --decimal float skips the integer path
 open(w("f4c.csv"), "w").write("\n".join(["1.5", "2.25", "3"] * 2000) + "\n")
 enc(w("f4c.csv"), w("f4c.splg"), "--decimal", "float", "--quiet")
 se = js("summary", w("f4c.splg"))["series"]
 check(se["stored_as"] == "f32" and se["lossless"] and se["scale_exp"] == 0, f"--decimal float {se}")
-# int32 に収まらない整数 → float 経路
+# integers that do not fit int32 -> float path
 open(w("f4d.csv"), "w").write("\n".join(["3000000000", "1", "16777217"] * 10) + "\n")
 p = enc(w("f4d.csv"), w("f4d.splg"), rc=3)
 
-# ---------------------------------------------------------------- 5. 欠損値
-print("[5] 欠損値")
+# ---------------------------------------------------------------- 5. missing values
+print("[5] missing values")
 texts = [f"{v:.2f}" for v in signal(6000, base=20, noise=0.2)]
-texts[10] = ""; texts[2000] = "NaN"; texts[3000] = "NA"   # 1 列の空行も欠損（位置をずらさない）
+texts[10] = ""; texts[2000] = "NaN"; texts[3000] = "NA"   # a blank line in a 1-column CSV is missing too (positions must not shift)
 open(w("miss.csv"), "w").write("v\n" + "\n".join(texts) + "\n")
 p = enc(w("miss.csv"), w("miss.splg"), rc=2)
-check("--allow-missing" in p.stderr.decode() and "3 点" in p.stderr.decode(), f"missing message {p.stderr.decode()[:200]}")
+check("--allow-missing" in p.stderr.decode() and "3 missing" in p.stderr.decode(), f"missing message {p.stderr.decode()[:200]}")
 enc(w("miss.csv"), w("miss.splg"), "--allow-missing", "--allow-lossy", "--quiet")
 hdr, rows = decode_csv(w("miss.splg"))
 check(rows[10][1] == "NaN" and rows[2000][1] == "NaN" and rows[3000][1] == "NaN" and abs(float(rows[11][1]) - float(texts[11])) < 1e-4, "missing -> NaN")
 s = js("summary", w("miss.splg"))
 check(s["detected_anomalies"]["nonfinite"] >= 0 and s["series"]["stored_as"] == "f32", "missing summary")
 
-# ---------------------------------------------------------------- 6. 時間軸
-print("[6] 時間軸")
+# ---------------------------------------------------------------- 6. time axis
+print("[6] time axis")
 import datetime as dt
 def iso(t, tz=None, frac=0):
     s = t.strftime("%Y-%m-%dT%H:%M:%S")
@@ -214,7 +216,7 @@ def iso(t, tz=None, frac=0):
 t0 = dt.datetime(2026, 3, 1, 8, 0, 0)
 n = 12000
 vals = [f"{v:.1f}" for v in signal(n, base=50, noise=0.5)]
-# (a) 5 分間隔、+09:00
+# (a) 5-minute interval, +09:00
 rows = [f"{iso(t0 + dt.timedelta(minutes=5 * i), '+09:00')},{vals[i]}" for i in range(n)]
 open(w("t_a.csv"), "w").write("timestamp,temp (degC)\n" + "\n".join(rows) + "\n")
 enc(w("t_a.csv"), w("t_a.splg"), "--quiet")
@@ -233,7 +235,7 @@ z = js("zoom", w("t_a.splg"), "--center", "5000", "--window", "3")
 check(z["start_time"] == rows[4997].split(",")[0] and z["period_s"] == 300, f"zoom time {z.get('start_time')}")
 zc = cli("zoom", w("t_a.splg"), "--start", "10", "--count", "2", "--csv").stdout.decode().replace("\r\n", "\n")
 check(f"# time start={rows[10].split(',')[0]} period_s=300" in zc, "zoom csv time line")
-# (b) 360 Hz、Z、小数秒（ns に丸めた時刻から周期を推定）
+# (b) 360 Hz, Z, fractional seconds (period estimated from times rounded to ns)
 rows = []
 for i in range(n):
     ns = 1_700_000_000_000_000_000 + round(i * 1e9 / 360)
@@ -243,13 +245,13 @@ open(w("t_b.csv"), "w").write("time,ecg\n" + "\n".join(rows) + "\n")
 enc(w("t_b.csv"), w("t_b.splg"), "--quiet")
 ta = js("summary", w("t_b.splg"))["series"]["time_axis"]
 check(abs(ta["period_s"] - 1 / 360) < 1e-9 and ta["irregular_intervals"] == 0 and ta["start"].startswith("2023-11-14T22:13:20.000000000Z"), f"time b {ta}")
-# --period で上書きすると 1/360 秒ちょうど
+# overriding with --period gives exactly 1/360 s
 enc(w("t_b.csv"), w("t_b2.splg"), "--period", "360Hz", "--quiet")
 ta = js("summary", w("t_b2.splg"))["series"]["time_axis"]
 check(abs(ta["period_s"] - 1 / 360) < 1e-17 and ta["period"] == "2.77778 ms (360 Hz)", f"period 360Hz {ta}")
-# (c) Unix 時刻（ミリ秒）と、間隔の乱れ
+# (c) Unix time (milliseconds) and irregular intervals
 ms = [1_600_000_000_000 + 1000 * i for i in range(n)]
-for i in range(7000, n): ms[i] += 60_000                       # 7000 の直前で 1 分飛ぶ
+for i in range(7000, n): ms[i] += 60_000                       # jumps 1 minute just before 7000
 rows = [f"{ms[i]},{vals[i]}" for i in range(n)]
 open(w("t_c.csv"), "w").write("epoch_ms,v\n" + "\n".join(rows) + "\n")
 enc(w("t_c.csv"), w("t_c.splg"), "--time-column", "epoch_ms", "--time-unit", "ms", "--quiet")
@@ -264,7 +266,7 @@ z = js("zoom", w("t_c.splg"), "--start", "6990", "--count", "20")
 check(z.get("time_jump_in_range", {}).get("index") == 7000 and "times_approximate_from_index" not in z, f"zoom jump note {z.get('time_jump_in_range')}")
 z = js("zoom", w("t_c.splg"), "--start", "7000", "--count", "20")
 check("time_jump_in_range" not in z and z["start_time"] == utc_ms(ms[7000]), "zoom starting at jump")
-# 飛びが 5 箇所以上: 4 箇所までは正確、5 箇所目から先は近似と明示
+# 5 or more jumps: exact up to 4, approximate from the 5th on, and says so
 ms2 = [1_600_000_000_000 + 1000 * i for i in range(n)]
 for g in (1000, 2000, 3000, 4000, 5000, 6000):
     for i in range(g, n): ms2[i] += 5000
@@ -274,7 +276,7 @@ ta = js("summary", w("t_c2.splg"))["series"]["time_axis"]
 check(ta["irregular_intervals"] == 6 and len(ta["time_jumps"]) == 4 and ta["times_approximate_from_index"] == 5000, f"many jumps {ta}")
 hdr, drows = decode_csv(w("t_c2.splg"))
 check(all(drows[i][1] == utc_ms(ms2[i]) for i in range(5000)) and drows[5000][1] != utc_ms(ms2[5000]), "many jumps: exact before 5th")
-# (d) 時刻なし・--start と --period だけ
+# (d) no time column, only --start and --period
 x = np.round(signal(9000)).astype("<i4"); x.tofile(w("t_d.i32"))
 enc(w("t_d.i32"), w("t_d.splg"), "--start", "2026-12-03 09:00", "--period", "2.5ms", "--unit", "mV", "--name", "ch1", "--quiet")
 se = js("summary", w("t_d.splg"))["series"]
@@ -284,36 +286,36 @@ se = js("summary", w("t_d2.splg"))["series"]
 check(se["time_axis"]["start"] is None and se["time_axis"]["period_s"] == 300 and se["time_axis"]["total_duration_s"] == 300 * 9000, f"period only {se}")
 s = js("summary", w("t_d2.splg"))
 check(all("start_time" not in e and e["duration_s"] == 300 * e["duration"] for e in s["detected_anomalies"]["top_events"]), "period only: duration but no time")
-# (e) 時刻が戻る
+# (e) time goes backwards
 rows = [f"{iso(t0 + dt.timedelta(seconds=i if i < 50 else i - 30))},{vals[i]}" for i in range(100)]
 open(w("t_e.csv"), "w").write("\n".join(rows) + "\n")
 p = enc(w("t_e.csv"), w("t_e.splg"))
-check("時刻が戻る" in p.stdout.decode().replace("\r\n", "\n"), "non-monotonic warning")
+check("time goes backwards" in p.stdout.decode().replace("\r\n", "\n"), "non-monotonic warning")
 ta = js("summary", w("t_e.splg"))["series"]["time_axis"]
 check(ta["time_jumps"] == [{"index": 50, "time": iso(t0 + dt.timedelta(seconds=20)), "jump_s": -30}], f"non-monotonic jump {ta}")
 
-# ---------------------------------------------------------------- 7. CSV の誤り
-print("[7] CSV の誤り")
+# ---------------------------------------------------------------- 7. CSV errors
+print("[7] CSV errors")
 open(w("e1.csv"), "w").write("v\n1\n2\nabc\n4\n")
-p = enc(w("e1.csv"), w("e1.splg"), rc=2); check("行 4" in p.stderr.decode(), f"bad number line {p.stderr.decode()}")
+p = enc(w("e1.csv"), w("e1.splg"), rc=2); check("line 4" in p.stderr.decode(), f"bad number line {p.stderr.decode()}")
 open(w("e2.csv"), "w").write("a,b\n1,2\n3\n")
-p = enc(w("e2.csv"), w("e2.splg"), "--column", "b", rc=2); check("列が足りません" in p.stderr.decode(), "short row")
-p = enc(w("e2.csv"), w("e2.splg"), "--column", "zzz", rc=2); check("見つかりません" in p.stderr.decode(), "missing column")
+p = enc(w("e2.csv"), w("e2.splg"), "--column", "b", rc=2); check("too few columns" in p.stderr.decode(), "short row")
+p = enc(w("e2.csv"), w("e2.splg"), "--column", "zzz", rc=2); check("not found" in p.stderr.decode(), "missing column")
 open(w("e3.csv"), "w").write("time,v\n2026-01-01T00:00:00,1\nbad,2\n")
-p = enc(w("e3.csv"), w("e3.splg"), rc=2); check("時刻として読めません" in p.stderr.decode(), "bad time")
+p = enc(w("e3.csv"), w("e3.splg"), rc=2); check("not a time" in p.stderr.decode(), "bad time")
 open(w("e4.csv"), "w").write('v\n"1\n')
 p = enc(w("e4.csv"), w("e4.splg"), rc=2)
-open(w("e6.csv"), "w").write("# note\nv\n\n\n1.5\n2.5\n\n\n")      # 見出しの後と末尾の空行は数えない
+open(w("e6.csv"), "w").write("# note\nv\n\n\n1.5\n2.5\n\n\n")      # blank lines after the header and at the end do not count
 enc(w("e6.csv"), w("e6.splg"), "--quiet")
 hdr, rows = decode_csv(w("e6.splg")); check([r[1] for r in rows] == ["1.5", "2.5"], f"blank lines outside data {rows}")
-open(w("e7.csv"), "w").write("v\n1.5\n\n2.5\n")                     # データの途中の空行は欠損
-p = enc(w("e7.csv"), w("e7.splg"), rc=2); check("1 点" in p.stderr.decode(), "blank line inside data = missing")
+open(w("e7.csv"), "w").write("v\n1.5\n\n2.5\n")                     # a blank line inside the data is missing
+p = enc(w("e7.csv"), w("e7.splg"), rc=2); check("1 missing" in p.stderr.decode(), "blank line inside data = missing")
 open(w("e5.csv"), "w").write("a,b,c\n1,2,3\n4,5,6\n")
 p = enc(w("e5.csv"), w("e5.splg"))
-check("他の数値の列: b, c" in p.stderr.decode(), "multi-column note")
+check("other numeric columns: b, c" in p.stderr.decode(), "multi-column note")
 
-# ---------------------------------------------------------------- 8. 旧形式・比較・破損
-print("[8] 旧形式、compare、decode の破損")
+# ---------------------------------------------------------------- 8. old formats, compare, corrupt decode
+print("[8] old formats, compare, corrupt decode")
 for v in (1, 2, 3):
     enc(w("t_d.i32"), w(f"old{v}.splg"), "--version", v, "--quiet")
     s = js("summary", w(f"old{v}.splg"))
@@ -327,7 +329,7 @@ c = js("compare", w("csv3_0.splg"), w("csv3_0.splg"))
 check(c["series"][0]["known"] and c["detected_anomalies"]["delta"] == 0, "compare v4")
 c = js("compare", w("t_a.splg"), w("t_d.splg"))
 check("scale_exp" in c["config_diff"], f"compare scale diff {c.get('config_diff')}")
-# 破損: ブロック 1 の A を 1 ビット反転 → csv は飛ばして続ける、raw は止める
+# corruption: flip 1 bit in A of block 1 -> csv skips and continues, raw stops
 b = bytearray(open(w("t_a.splg"), "rb").read())
 off = 256; n0, nb0, la0, lb0 = struct.unpack_from("<4I", b, off); off += 64 + la0 + lb0
 n1, nb1, la1, lb1 = struct.unpack_from("<4I", b, off); b[off + 64 + la1 // 2] ^= 0x10
@@ -340,13 +342,34 @@ p = cli("decode", w("t_bad.splg"), "--format", "raw", rc=1)
 check(len(p.stdout) == 4096 * 4, "decode corrupt raw stops")
 p = cli("decode", w("t_a.splg"), "--start", "100", "--count", "5")
 check([l.split(",")[0] for l in p.stdout.decode().replace("\r\n", "\n").strip().split("\n")[1:]] == ["100", "101", "102", "103", "104"], "decode range")
-# 出力先が既にあっても上書き（一時ファイル → 名前変更）
+# overwrite even if the output exists (temporary file -> rename)
 enc(w("t_d.i32"), w("t_d.splg"), "--quiet")
 check(not os.path.exists(w("t_d.splg.tmp")), "no tmp left")
-if os.name != "nt" and os.path.exists("/dev/null"):     # 特殊ファイルには直接書く（置き換えない）
+if os.name != "nt" and os.path.exists("/dev/null"):     # write special files directly (do not replace them)
     import stat as st_
     enc(w("t_d.i32"), "/dev/null", "--quiet")
     check(st_.S_ISCHR(os.stat("/dev/null").st_mode) and not os.path.exists("/dev/null.tmp"), "special file output is written directly")
 
-print(f"結果: {checks} 項目中 {checks - fails} 合格" + ("、すべて合格" if not fails else f"、{fails} 件失敗"))
+# ---------------------------------------------------------------- 9. Japanese messages (SPLOG_LANG / locale)
+print("[9] Japanese messages")
+def enc_env(env, *args, rc=0):
+    e = dict(os.environ); e.pop("SPLOG_LANG", None); e.pop("LC_ALL", None); e.pop("LC_MESSAGES", None); e.update(env)
+    p = subprocess.run([ENC, *map(str, args)], capture_output=True, env=e)
+    check(p.returncode == rc, f"enc rc {p.returncode} != {rc}: {args} {env}")
+    return p.stdout.decode("utf-8", "replace").replace("\r\n", "\n"), p.stderr.decode("utf-8", "replace")
+ja = {"SPLOG_LANG": "ja"}
+_, err = enc_env(ja, w("e1.csv"), w("e1.splg"), rc=2); check("行 4" in err and "数値として読めません" in err, f"ja bad number {err}")
+_, err = enc_env(ja, w("e2.csv"), w("e2.splg"), "--column", "zzz", rc=2); check("値の列「zzz」が見つかりません" in err, f"ja missing column {err}")
+_, err = enc_env(ja, w("e7.csv"), w("e7.splg"), rc=2); check("欠損値" in err and "1 点" in err, f"ja missing {err}")
+_, err = enc_env(ja, w("e5.csv"), w("e5.splg")); check("他の数値の列: b, c" in err, f"ja multi-column {err}")
+out, _ = enc_env(ja, w("t_e.csv"), w("t_e.splg")); check("格納:" in out and "時刻が戻る" in out, f"ja report {out}")
+_, err = enc_env(ja, w("f4.csv"), w("f4.splg"), rc=3); check("値が変わります" in err and "--allow-lossy" in err, f"ja lossy {err[:200]}")
+out, _ = enc_env({"SPLOG_LANG": "en"}, w("t_e.csv"), w("t_e.splg")); check("stored:" in out and "格納" not in out, f"en report {out}")
+if os.name != "nt":   # from the locale when SPLOG_LANG is unset; SPLOG_LANG wins
+    out, _ = enc_env({"LANG": "ja_JP.UTF-8"}, w("t_e.csv"), w("t_e.splg")); check("格納:" in out, "LANG=ja -> Japanese")
+    out, _ = enc_env({"LANG": "C.UTF-8"}, w("t_e.csv"), w("t_e.splg")); check("stored:" in out, "LANG=C -> English")
+    out, _ = enc_env({"LANG": "ja_JP.UTF-8", "SPLOG_LANG": "en"}, w("t_e.csv"), w("t_e.splg")); check("stored:" in out, "SPLOG_LANG=en wins")
+    out, _ = enc_env({"LANG": "C", "LC_ALL": "ja_JP.UTF-8"}, w("t_e.csv"), w("t_e.splg")); check("格納:" in out, "LC_ALL=ja wins over LANG")
+
+print(f"result: {checks - fails} of {checks} passed" + (", all passed" if not fails else f", {fails} FAILED"))
 sys.exit(1 if fails else 0)

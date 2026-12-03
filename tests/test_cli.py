@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""splog-cli のテスト（JSON スキーマ v1 の約束と、値・異常フラグ・状態の正しさ）。
-使い方: python3 test_cli.py <splog-cli> <splog_enc> <data ディレクトリ> <作業ディレクトリ>
-正解は data/*.{i32,f32}（生値）と data/*.isb_fixed8 / isb_adapt6（Python 版分離器の判定。C++ 版と一致済み）。"""
+"""Tests for splog-cli (the JSON schema v1 contract, and correct values, anomaly flags and status).
+Usage: python3 test_cli.py <splog-cli> <splog_enc> <data dir> <work dir>
+Ground truth: data/*.{i32,f32} (raw values) and data/*.isb_fixed8 / isb_adapt6 (decisions of the Python detector, identical to the C++ one)."""
 import json, os, random, struct, subprocess, sys
 import numpy as np
+
+os.environ["SPLOG_LANG"] = "en"   # deterministic message language
 
 CLI, ENC, DATA, WORK = sys.argv[1:5]
 os.makedirs(WORK, exist_ok=True)
@@ -16,9 +18,9 @@ def check(cond, msg):
     checks += 1
     if not cond:
         fails += 1
-        print("FAIL", msg)   # 失敗はすべて表示する
+        print("FAIL", msg)   # print every failure
 
-def reject_const(x):   # 素の NaN / Infinity を JSON に出していないこと
+def reject_const(x):   # no bare NaN / Infinity in the JSON
     raise ValueError("bare constant " + x)
 
 def run(*args, rc_ok=(0, 1)):
@@ -38,9 +40,9 @@ def js(*args, rc_ok=(0, 1)):
 def enc(src, dst, *opts):
     subprocess.run([ENC, src, dst, *opts], check=True, capture_output=True)
 
-def blocks_of(path):   # 版 3 のブロック境界（オフセット, n, nb, la, lb）
+def blocks_of(path):   # version 3 block boundaries (offset, n, nb, la, lb)
     b = open(path, "rb").read()
-    off, out = {1: 16, 2: 16, 3: 48}.get(b[4], 256), []   # ファイルヘッダの長さ（版 4 は 256 B）
+    off, out = {1: 16, 2: 16, 3: 48}.get(b[4], 256), []   # file header length (256 B for version 4)
     while struct.unpack_from("<I", b, off)[0] != 0x454C5053:
         n, nb, la, lb = struct.unpack_from("<4I", b, off)
         out.append((off, n, nb, la, lb)); off += 64 + la + lb
@@ -93,7 +95,7 @@ for nm in names:
         check(sum(da["amplitude_sigma_hist"].values()) == da["count"], f"{nm} hist sum")
         check(abs(sum(da["anomaly_share_by_decile"]) - 1) < 0.01 or da["count"] == 0, f"{nm} deciles share")
         check("by_position_deciles" not in da, f"{nm} old deciles name removed")
-        # 張り付き候補: 件数・最初と最後の位置・10 分位ごとの件数を生データと突き合わせる
+        # stuck-value candidates: check count, first and last position and per-decile counts against the raw data
         for cand in da["stuck_value_candidates"]:
             vr = (int(cand["value"]["bits"], 16) if f32 else cand["value"] & 0xFFFFFFFF)
             pos = np.flatnonzero((raw == vr) & (isb == 1))
@@ -102,7 +104,7 @@ for nm in names:
                   f"{nm} {mode} stuck position {cand['count']} {len(pos)}")
         s2, _ = js("summary", path, "--merge-gap", "5")
         check(s2["detected_anomalies"]["events"] == runs(isb, 5)[0] and s2["detected_anomalies"]["merge_gap"] == 5, f"{nm} merge-gap")
-        # 本線の min / max / mean（B を除いた点）
+        # mainline min / max / mean (points not in B)
         main = raw[isb == 0]
         dom = (np.where(main & 0x80000000, ~main, main | 0x80000000) if f32 else (main ^ 0x80000000)).astype(np.uint32)
         g = s["global"]
@@ -115,7 +117,7 @@ for nm in names:
               g["mainline_max_block"] == int(midx[np.flatnonzero(dom == dom.max())[0]]) // 4096, f"{nm} global min/max block")
         check(g["mainline_min_index"] == int(midx[np.flatnonzero(dom == dom.min())[0]]) and
               g["mainline_max_index"] == int(midx[np.flatnonzero(dom == dom.max())[0]]), f"{nm} global min/max index")
-        def run_of(i0):   # i0 を含み同じ生値が続く区間
+        def run_of(i0):   # run containing i0 where the same raw value continues
             lo_, hi_ = i0, i0 + 1
             while lo_ > 0 and raw[lo_ - 1] == raw[i0]: lo_ -= 1
             while hi_ < N and raw[hi_] == raw[i0]: hi_ += 1
@@ -123,7 +125,7 @@ for nm in names:
         check(g["mainline_min_run"] == run_of(g["mainline_min_index"]) and g["mainline_max_run"] == run_of(g["mainline_max_index"]), f"{nm} min/max run")
         stuck_raw = {(int(c["value"]["bits"], 16) if f32 else c["value"] & 0xFFFFFFFF) for c in da["stuck_value_candidates"]}
         check(abs(g["mainline_mean"] - vals.mean()) <= 1e-8 * max(1, abs(vals.mean())), f"{nm} global mean {g['mainline_mean']} {vals.mean()}")
-        # top_events: 異常点のどれか、|diff| の降順
+        # top_events: each is an anomaly, sorted by |diff| descending
         te = da["top_events"]
         check(all(isb[e["peak_index"]] == 1 and e["start"] <= e["peak_index"] < e["start"] + e["duration"] for e in te), f"{nm} events in B")
         check(all(abs(te[i]["diff_from_block_mean"]) >= abs(te[i + 1]["diff_from_block_mean"]) for i in range(len(te) - 1)), f"{nm} events order")
@@ -131,7 +133,7 @@ for nm in names:
         check(all(int(raw[e["peak_index"]]) not in stuck_raw for e in te), f"{nm} top_events exclude stuck values")
         se, _ = js("summary", path, "--all-events")
         check(len(se["detected_anomalies"]["top_events"]) + se["detected_anomalies"]["top_events_excluded_stuck_events"] == ev, f"{nm} all-events + excluded = events")
-        # notable_blocks: step だけのブロックは出さない。min_index / max_index はそのブロックの本線で値が min / max の最初の点
+        # notable_blocks: step-only blocks are not listed. min_index / max_index are the first mainline points in the block with the min / max value
         for b in s["notable_blocks"]:
             check(b["reasons"] != ["step"] and len(b["reasons"]) > 0, f"{nm} notable not step-only {b['reasons']}")
             if "min_index" in b:
@@ -145,11 +147,11 @@ for nm in names:
                       int(segm[np.flatnonzero(raw[segm] == raw[ma])[0]]) == ma, f"{nm} notable max_index")
             else:
                 check(not any(r.startswith(("range_", "mean_")) for r in b["reasons"]), f"{nm} outlier block has index")
-        # all-blocks の合計
+        # all-blocks totals
         sa, _ = js("summary", path, "--all-blocks")
         check(sum(b["anomalies"] for b in sa["blocks"]) == isb.sum() and sa["blocks"][-1]["end"] == N, f"{nm} all-blocks")
         check(all(b["start"] == i * 4096 for i, b in enumerate(sa["blocks"])), f"{nm} all-blocks starts")
-        # 10 分位の異常率: ブロック按分の定義どおりに再計算、また生データの異常率とも近いこと
+        # decile anomaly rates: recompute per the block-apportioning definition, and close to the raw-data rate
         cnt = [0.0] * 10; pts = [0.0] * 10
         for b in sa["blocks"]:
             for k in range(10):
@@ -164,7 +166,7 @@ for nm in names:
         stuck_mask = np.isin(raw, [int(c_["value"]["bits"], 16) if f32 else c_["value"] & 0xFFFFFFFF for c_ in da["stuck_value_candidates"]]) & (isb == 1)
         exact_x = [(isb[N * k // 10: N * (k + 1) // 10].astype(int) - stuck_mask[N * k // 10: N * (k + 1) // 10]).mean() for k in range(10)]
         check(all(abs(da["anomaly_rate_by_decile_excluding_stuck"][k] - exact_x[k]) < 0.1 * exact_x[k] + 0.002 for k in range(10)), f"{nm} rate excl stuck ~ exact")
-        # ---- zoom（JSON と CSV）
+        # ---- zoom (JSON and CSV)
         for q in range(25):
             st = rng.randrange(N + 50); cnt = rng.choice([1, 2, 7, 100, 4096, 5000, 9000])
             z, rc = js("zoom", path, "--start", str(st), "--count", str(cnt))
@@ -191,16 +193,16 @@ for nm in names:
             if not f32 and int(parts[1]) != val_of(int(raw[i]), False): okc = False
         check(okc, f"{nm} csv rows")
 
-# ---- 切れたファイル
-print("[切れ]")
+# ---- truncated files
+print("[truncated]")
 nm = "sensor_i32_5pct"; src = f"{DATA}/{nm}.i32"; raw = np.fromfile(src, dtype=np.uint32); isb = np.fromfile(f"{DATA}/{nm}.isb_fixed8", dtype=np.uint8)
 full = f"{WORK}/{nm}_fixed.splg"
 b, blks, toff = blocks_of(full)
 ncut = 0
 for q in range(40):
-    cp = rng.randrange(blks[0][0], len(b))   # ファイルヘッダより後ろで切る
-    if q == 0: cp = toff        # トレーラだけ欠ける
-    if q == 1: cp = blks[10][0]  # ブロック境界
+    cp = rng.randrange(blks[0][0], len(b))   # cut after the file header
+    if q == 0: cp = toff        # only the trailer is missing
+    if q == 1: cp = blks[10][0]  # block boundary
     t = f"{WORK}/cut.splg"; open(t, "wb").write(b[:cp])
     nfull = sum(1 for (off, n, nb, la, lb) in blks if off + 64 + la + lb <= cp)
     valid = min(len(raw), nfull * 4096)
@@ -213,8 +215,8 @@ for q in range(40):
           f"cut zoom {cp}: {z.get('status')} {z.get('returned')}")
     ncut += 1
 
-# ---- 破損
-print("[破損]")
+# ---- corruption
+print("[corrupt]")
 ncor = 0
 for q in range(60):
     kind = q % 4
@@ -226,7 +228,7 @@ for q in range(60):
         if lb == 0: continue
         t[off + 64 + la + rng.randrange(lb)] ^= 1; reason = "crcB_mismatch"
     elif kind == 2: t[off + rng.randrange(60)] ^= 1 << rng.randrange(8); reason = "crcH_mismatch"
-    else:   # A を 2 ブロック壊す
+    else:   # damage A in 2 blocks
         k2 = (k + 1 + rng.randrange(len(blks) - 2)) % (len(blks) - 1)
         if k2 == k: continue
         t[off + 64 + rng.randrange(la)] ^= 1
@@ -241,17 +243,17 @@ for q in range(60):
         check(rc == 1 and s["status"] == "corrupt" and s["valid_samples"] == exp_valid and s["expected_samples"] == len(raw) and
               cb == [{"block": k, "start": k * 4096, "end": k * 4096 + n, "reason": reason}] and s["detected_anomalies"]["count"] == exp_cnt,
               f"corrupt kind={kind} blk={k}: {s.get('status')} {cb} valid {s.get('valid_samples')}")
-        if kind == 0:   # A の CRC 検査を切ると気付かない（ことを明示的に確認）
+        if kind == 0:   # with the A CRC check off, it goes unnoticed (checked explicitly)
             s2, rc2 = js("summary", p, "--no-verify-a")
             check(rc2 == 0 and s2["status"] == "ok", "no-verify-a misses A corruption (by design)")
-        # zoom: 破損ブロックをまたぐ範囲
+        # zoom: range across the corrupt block
         st = max(0, k * 4096 - 50); cnt = n + 100
         z, rc = js("zoom", p, "--start", str(st), "--count", str(cnt))
         rows = z["rows"]
         exp_idx = [i for i in range(st, min(len(raw), st + cnt)) if not (k * 4096 <= i < k * 4096 + n)]
         check(rc == 1 and z["status"] == "corrupt" and z["corrupt_blocks"] == [{"block": k, "start": k * 4096, "end": k * 4096 + n, "reason": reason}] and
               [r[0] for r in rows] == exp_idx and all(row_ok(r, r[0], raw, isb, False) for r in rows), f"corrupt zoom kind={kind} blk={k} {z.get('corrupt_blocks')}")
-        # 破損に触れない範囲は ok
+        # ranges that do not touch the corruption are ok
         far = (k + 3) % (len(blks) - 1)
         z, rc = js("zoom", p, "--start", str(far * 4096 + 10), "--count", "50")
         check(rc == 0 and z["status"] == "ok" and len(z["rows"]) == 50, f"corrupt far zoom blk={k} far={far}")
@@ -265,11 +267,11 @@ for q in range(60):
     else:
         check(rc == 1 and s["status"] == "corrupt" and len(cb) == 2 and s["valid_samples"] == len(raw) - blks[k][1] - blks[k2][1], f"corrupt 2 blocks {cb}")
     ncor += 1
-# ファイルヘッダの破損
+# file header corruption
 t = bytearray(b); t[20] ^= 1; open(f"{WORK}/cor.splg", "wb").write(bytes(t))
 s, rc = js("summary", f"{WORK}/cor.splg")
 check(rc == 1 and s["status"] == "corrupt" and s["valid_samples"] == 0 and s["corrupt_blocks"][0]["reason"] == "file_header_invalid", "file header corrupt")
-# トレーラの破損（マジック以外）
+# trailer corruption (other than the magic)
 t = bytearray(b); t[toff + 8] ^= 1; open(f"{WORK}/cor.splg", "wb").write(bytes(t))
 s, rc = js("summary", f"{WORK}/cor.splg")
 check(rc == 1 and s["status"] == "corrupt" and s["valid_samples"] == len(raw) and s["corrupt_blocks"][0]["block"] is None and
@@ -308,7 +310,7 @@ check(c["mainline"]["min_index"] == [s1_["global"]["mainline_min_index"], s2_["g
       c["mainline"]["max_index"] == [s1_["global"]["mainline_max_index"], s2_["global"]["mainline_max_index"]], "compare mainline index")
 c, rc = js("compare", a, f"{WORK}/cor.splg")
 check(rc == 1 and c["health"][1]["status"] == "corrupt", "compare with corrupt")
-# 本線 min の連続区間: ブロック境界をまたぐドロップアウト（先頭側の数点を B に入れても区間全体が出るか）
+# run of the mainline min: a dropout across a block boundary (is the whole run reported even if a few leading points went to B?)
 for lo_d, hi_d in ((4000, 4500), (8190, 8192 + 4096 * 2 + 7), (0, 300)):
     xd = np.fromfile(f"{DATA}/sensor_i32_1pct.i32", dtype=np.int32).copy()
     xd[lo_d:hi_d] = -5
@@ -320,7 +322,7 @@ for lo_d, hi_d in ((4000, 4500), (8190, 8192 + 4096 * 2 + 7), (0, 300)):
     print(f"  dropout {lo_d}-{hi_d}: first mainline point {first_main}")
     check(rc == 0 and g_["mainline_min"] == -5 and g_["mainline_min_index"] == first_main and
           g_["mainline_min_run"] == {"start": lo_d, "end": hi_d, "length": hi_d - lo_d}, f"dropout run {lo_d}-{hi_d}: {g_.get('mainline_min_run')} idx {g_.get('mainline_min_index')} first_main {first_main}")
-# 張り付き候補: 量子化された信号で、ありふれた値（隣の値も同じくらい多い）は候補にしない。本物の張り付き値（0）は残る
+# stuck-value candidates: in a quantized signal, common values (neighbours equally common) are not candidates. A real stuck value (0) remains
 rq = np.random.default_rng(5)
 nq = 300_000
 xq = (1000 + np.round(30 * np.sin(2 * np.pi * np.arange(nq) / 300) + rq.normal(0, 1, nq))).astype(np.int64)
@@ -333,7 +335,7 @@ for with_zero in (False, True):
     s_, rc = js("summary", f"{WORK}/quant.splg")
     sv_ = [c_["value"] for c_ in s_["detected_anomalies"]["stuck_value_candidates"]]
     check(rc == 0 and sv_ == ([0] if with_zero else []), f"quantized stuck candidates (zero={with_zero}): {sv_}")
-# 差が出ている範囲: 同じ生データの一部区間にだけスパイクを足し、changed_ranges がその区間を指すか
+# changed ranges: add spikes to only part of the same raw data; changed_ranges must point at that part
 xs = np.fromfile(f"{DATA}/sensor_i32_1pct.i32", dtype=np.int32).copy()
 rg_ = np.random.default_rng(11)
 lo_b, hi_b = 32768, 2 * 32768
@@ -347,8 +349,8 @@ check(rc == 0 and len(cr) == 1 and cr[0]["start"] == lo_b and cr[0]["end"] == hi
 z, _ = js("zoom", f"{WORK}/burst.splg", "--start", str(cr[0]["start"]), "--count", str(cr[0]["end"] - cr[0]["start"]))
 check(sum(r[2] for r in z["rows"]) == cr[0]["anomalies"][1] and int(isb_s[cr[0]["start"]:cr[0]["end"]].sum()) == cr[0]["anomalies"][0], "compare burst counts")
 
-# ---- 版 1 / 2
-print("[版 1/2]")
+# ---- versions 1 / 2
+print("[v1/2]")
 for v in ("1", "2"):
     p = f"{WORK}/v{v}.splg"; enc(f"{DATA}/sensor_f32_1pct.f32", p, "--f32", "--version", v)
     raw = np.fromfile(f"{DATA}/sensor_f32_1pct.f32", dtype=np.uint32); isb = np.fromfile(f"{DATA}/sensor_f32_1pct.isb_fixed8", dtype=np.uint8)
@@ -359,13 +361,13 @@ for v in ("1", "2"):
     z, _ = js("zoom", p, "--start", "777", "--count", "333")
     check(z["status"] == "ok" and all(row_ok(r, 777 + j, raw, isb, True) for j, r in enumerate(z["rows"])), f"v{v} zoom")
 
-# ---- float の特殊値（NaN / ±Inf / −0.0）
-print("[特殊値]")
+# ---- float special values (NaN / +-Inf / -0.0)
+print("[special values]")
 x = (np.sin(np.arange(20000) / 50) + np.random.default_rng(3).normal(0, 0.01, 20000)).astype(np.float32)
 sp = {1000: np.nan, 2000: np.inf, 3000: -np.inf, 4000: 1e30}
 for i, v in sp.items(): x[i] = v
 xb = x.view(np.uint32).copy()
-xb[5000] = 0x80000000; xb[5001] = 0x7FC00001; xb[6000] = 0x80000000  # -0.0 と別の NaN
+xb[5000] = 0x80000000; xb[5001] = 0x7FC00001; xb[6000] = 0x80000000  # -0.0 and a different NaN
 xb.tofile(f"{WORK}/spec.f32")
 enc(f"{WORK}/spec.f32", f"{WORK}/spec.splg", "--f32")
 s, rc = js("summary", f"{WORK}/spec.splg")
@@ -379,10 +381,10 @@ z, _ = js("zoom", f"{WORK}/spec.splg", "--start", "2000", "--count", "1"); check
 z, _ = js("zoom", f"{WORK}/spec.splg", "--start", "3000", "--count", "1"); check(z["rows"][0][1] == "-Inf", "-Inf string")
 z, _ = js("zoom", f"{WORK}/spec.splg", "--start", "5000", "--count", "2"); check(z["rows"][0][2] == "0x80000000" and z["rows"][1][2] == "0x7fc00001", "-0.0 / NaN payload bits")
 
-# ---- 使い方の誤り
+# ---- usage errors
 p = subprocess.run([CLI, "zoom", f"{WORK}/spec.splg"], capture_output=True); check(p.returncode == 2, "usage rc")
 p = subprocess.run([CLI, "summary", "/nonexistent"], capture_output=True); check(p.returncode == 2, "missing file rc")
 
-print(f"切れ {ncut} 通り、破損 {ncor} 通り、検査 {checks} 項目")
-print("結果: すべて合格" if not fails else f"結果: 失敗 {fails} 件")
+print(f"{ncut} truncations, {ncor} corruptions, {checks} checks")
+print("result: all passed" if not fails else f"result: {fails} FAILED")
 sys.exit(1 if fails else 0)

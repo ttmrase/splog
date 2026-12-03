@@ -1,3 +1,6 @@
+// test_stream.cpp - tests for the stream decoder, block index and decode_range (also run under ASan/UBSan)
+//
+// (日本語)
 // test_stream.cpp — ストリーム版デコーダ・ブロック索引・decode_range のテスト（ASan/UBSan でも回す）
 #include "splog.hpp"
 
@@ -19,7 +22,7 @@ static bool vec_write(void* u, const void* p, size_t n) {
   return true;
 }
 
-// メモリ上のバイト列を読む Reader。maxchunk>0 なら 1 回の read を短く切る（部分読みの確認）。
+// Reader over bytes in memory. If maxchunk > 0, each read is cut short (checks partial reads).
 struct MemSrc {
   const uint8_t* d; size_t len; size_t pos = 0; size_t maxchunk = 0; std::mt19937_64* rng = nullptr;
   uint64_t bytes = 0, reads = 0, seeks = 0;
@@ -62,7 +65,7 @@ struct Result {
   bool opened = false;
   Status st_scan = Status::Ok, st_dec = Status::Ok;
   std::vector<std::pair<uint64_t, uint32_t>> anoms;
-  std::vector<uint32_t> vals;   // 復元できた分
+  std::vector<uint32_t> vals;   // values decoded so far
   bool dec_ok = false;
 };
 
@@ -121,8 +124,8 @@ int main(int argc, char** argv) {
   const char* names[] = {"sensor_i32_1pct", "sensor_i32_5pct", "sensor_f32_1pct", "sensor_f32_5pct",
                          "xrd_i32", "ftir_f32", "rail_i32_1pct", "rail_i32_5pct"};
 
-  // ---- 1. メモリ版とストリーム版の一致（版 1 / 版 2 × seek あり / なし / 部分読み）
-  std::printf("[1] メモリ版とストリーム版の一致\n");
+  // ---- 1. memory and stream decoders agree (version 1 / version 2 x with seek / without / partial reads)
+  std::printf("[1] memory and stream decoders agree\n");
   int n1 = 0;
   for (const char* nm : names) {
     bool f32 = std::string(nm).find("f32") != std::string::npos;
@@ -142,12 +145,12 @@ int main(int argc, char** argv) {
       }
     }
   }
-  std::printf("  %d 通り（異常一覧・全件復元の値・状態がすべて一致）\n", n1);
+  std::printf("  %d combinations (anomaly list, decoded values and status all agree)\n", n1);
 
   // ---- 2. decode_range
   std::printf("[2] decode_range\n");
   auto raw = load_raw(dir + "/sensor_i32_5pct.i32");
-  // 長めのデータ（25 万点 = 62 ブロック）で、索引の間引き（cap=4, 3, 2）も試す
+  // longer data (250k points = 62 blocks) also exercises index thinning (cap=4, 3, 2)
   std::vector<uint32_t> big;
   for (int t = 0; t < 2; ++t) big.insert(big.end(), raw.begin(), raw.end());
   big.insert(big.end(), raw.begin(), raw.begin() + 50000);
@@ -156,7 +159,7 @@ int main(int argc, char** argv) {
   for (int ver = 1; ver <= 4; ++ver) {
     EncConfig cfg; cfg.checksum = ver >= 2; cfg.version = ver;
     auto f = c.encode(big, cfg);
-    for (int icase = 0; icase < 5; ++icase) {   // 0: 索引なし, 1: 十分な索引, 2..4: cap=4,3,2 で間引き
+    for (int icase = 0; icase < 5; ++icase) {   // 0: no index, 1: big enough index, 2..4: thinned with cap=4,3,2
       const uint32_t caps[] = {0, 128, 4, 3, 2};
       uint64_t ib[128]; BlockIndex idx; idx.reset(ib, caps[icase]);
       MemSrc m{f.data(), f.size()};
@@ -179,23 +182,23 @@ int main(int argc, char** argv) {
         ++ranges;
       }
     }
-    // seek なしの Reader では decode_range は IoError
+    // decode_range with a Reader without seek is IoError
     MemSrc m{f.data(), f.size()};
     c.sd->open(m.reader(false));
     uint32_t tmp[4];
     CHECK(c.sd->decode_range(0, 4, tmp) == SIZE_MAX && c.sd->status() == Status::IoError, "no-seek");
   }
-  std::printf("  %d 範囲（単一ブロック内・境界跨ぎ・先頭/末尾・範囲外・0 件、索引なし/あり/間引き、版 1/2/3）\n", ranges);
+  std::printf("  %d ranges (within a block, across boundaries, start/end, out of range, empty; no index/index/thinned; versions 1/2/3)\n", ranges);
 
-  // ---- 3. 切れたファイル（電源断）
-  std::printf("[3] 切れたファイル\n");
+  // ---- 3. truncated files (power loss)
+  std::printf("[3] truncated files\n");
   {
     EncConfig cfg;
     auto f = c.encode(raw, cfg);
     int cuts = 0, rq = 0;
     std::vector<size_t> cutpos;
     for (int k = 0; k < 300; ++k) cutpos.push_back(rng() % f.size());
-    // ブロック境界とトレーラ途中も入れる
+    // include block boundaries and the middle of the trailer
     { size_t off = kFileHeaderV4; while (off < f.size() && get_u32(&f[off]) != kTrailerMagic) { cutpos.push_back(off); off += kBlockHeaderV3 + get_u32(&f[off + 8]) + get_u32(&f[off + 12]); } cutpos.push_back(off); cutpos.push_back(off + 10); }
     for (size_t cp : cutpos) {
       std::vector<uint8_t> t(f.begin(), f.begin() + cp);
@@ -210,13 +213,13 @@ int main(int argc, char** argv) {
       }
       if (!m.opened) continue;
       ++cuts;
-      // 索引は切れる前の完全なブロックまで
+      // the index covers the complete blocks before the cut
       uint64_t ib[64]; BlockIndex idx; idx.reset(ib, 64);
       MemSrc ms{t.data(), t.size()};
       c.sd->open(ms.reader(true));
       bool bi = c.sd->build_index(idx);
       CHECK(bi && idx.total == m.vals.size() && c.sd->status() == m.st_dec, "cut idx %zu: total %llu want %zu", cp, (unsigned long long)idx.total, m.vals.size());
-      // 範囲: 完全な部分は Ok、切れ目に掛かれば部分を返して Truncated
+      // ranges: Ok for the complete part; a range touching the cut returns the partial data and Truncated
       for (int q = 0; q < 6; ++q) {
         uint64_t st = rng() % (raw.size() + 100); size_t cnt = 1 + rng() % 6000;
         std::vector<uint32_t> out(cnt + 1);
@@ -230,11 +233,11 @@ int main(int argc, char** argv) {
         ++rq;
       }
     }
-    std::printf("  切断位置 %d 通り × 3 読み方で一致、索引は切れる前まで、範囲 %d 件も正しい\n", cuts, rq);
+    std::printf("  %d cut positions x 3 readers agree, index up to the cut, %d ranges correct\n", cuts, rq);
   }
 
-  // ---- 4. 破損
-  std::printf("[4] 破損\n");
+  // ---- 4. corruption
+  std::printf("[4] corruption\n");
   {
     EncConfig cfg;
     auto f = c.encode(raw, cfg);
@@ -246,20 +249,20 @@ int main(int argc, char** argv) {
       auto t = f;
       int kind = k % 3;
       size_t blk = rng() % nblk;
-      if (kind == 0) t[rng() % t.size()] ^= static_cast<uint8_t>(1u << (rng() % 8));                    // どこでも 1 ビット
+      if (kind == 0) t[rng() % t.size()] ^= static_cast<uint8_t>(1u << (rng() % 8));                    // 1 bit anywhere
       else if (kind == 1) { size_t a = bo[blk] + kBlockHeaderV3; size_t la = get_u32(&f[bo[blk] + 8]); t[a + rng() % la] ^= 1; }  // A
-      else t[bo[blk] + rng() % kBlockHeaderV3] ^= static_cast<uint8_t>(1u << (rng() % 8));                // ヘッダ
+      else t[bo[blk] + rng() % kBlockHeaderV3] ^= static_cast<uint8_t>(1u << (rng() % 8));                // header
       Result m = mem_read(c, t, raw.size());
       Result s = stream_read(c, t, true, 0, rng);
       bool eq = s.opened == m.opened && (!m.opened || (s.anoms == m.anoms && s.st_scan == m.st_scan && s.st_dec == m.st_dec));
       CHECK(eq, "corrupt k=%d kind=%d: %s/%s %s/%s", k, kind, sname(s.st_scan), sname(m.st_scan), sname(s.st_dec), sname(m.st_dec));
       CHECK(!m.opened || m.st_dec != Status::Ok, "undetected");
       same += eq;
-      if (kind == 1 && m.opened) {   // 破損ブロックに触れる範囲は Corrupt、触れない範囲は正しく返す
+      if (kind == 1 && m.opened) {   // ranges touching the corrupt block are Corrupt; ranges that do not are returned correctly
         uint64_t ib[64]; BlockIndex idx; idx.reset(ib, 64);
         MemSrc ms{t.data(), t.size()};
         c.sd->open(ms.reader(true));
-        c.sd->build_index(idx);      // ヘッダは無傷なので索引は作れる（A の破損はヘッダ走査では見えない）
+        c.sd->build_index(idx);      // the header is intact, so the index can be built (A corruption is invisible to a header walk)
         for (int q = 0; q < 4; ++q) {
           uint64_t st = rng() % raw.size(); size_t cnt = 1 + rng() % 9000;
           std::vector<uint32_t> out(cnt + 1);
@@ -274,11 +277,11 @@ int main(int argc, char** argv) {
         }
       }
     }
-    std::printf("  %d 本でメモリ版と状態・出力が一致（すべて Ok 以外として検出）、破損ブロックを含む/含まない範囲 %d 件も正しい\n", same, rq);
+    std::printf("  %d files: status and output agree with the memory decoder (all detected as not Ok); %d ranges with/without the corrupt block correct\n", same, rq);
   }
 
-  // ---- 4b. 版 4: 系列の情報の往復と、版 3 のファイルが従来どおり読めること
-  std::printf("[4b] 版 4 の系列の情報\n");
+  // ---- 4b. version 4: series info round trip, and version 3 files still read as before
+  std::printf("[4b] version 4 series info\n");
   {
     auto r = load_raw(dir + "/sensor_i32_1pct.i32");
     EncConfig cfg;
@@ -298,7 +301,7 @@ int main(int argc, char** argv) {
           std::strcmp(g.name, mt.name) == 0, "meta roundtrip");
     Result rs = mem_read(c, f, r.size());
     CHECK(rs.st_dec == Status::Ok && rs.vals == r, "v4 meta decode");
-    for (int b = 48; b < 252; ++b) {   // 系列の情報のどのバイトが壊れても、ファイルヘッダの破損として検出
+    for (int b = 48; b < 252; ++b) {   // whichever byte of the series info is damaged, it is detected as a corrupt file header
       auto t = f; t[b] ^= 0x01;
       MemSrc m2{t.data(), t.size()};
       CHECK(!c.sd->open(m2.reader(true)) && c.sd->fail_reason() == Fail::FileHeader, "meta byte %d", b);
@@ -308,11 +311,11 @@ int main(int argc, char** argv) {
     MemSrc m3{f3.data(), f3.size()};
     CHECK(c.sd->open(m3.reader(true)) && c.sd->info().version == 3 && !c.sd->info().has_meta, "v3 still readable");
     CHECK(f.size() == f3.size() + (kFileHeaderV4 - kFileHeaderV3), "v4 = v3 + 208 B");
-    std::printf("  往復・破損検出・版 3 互換 ok\n");
+    std::printf("  round trip, corruption detection, version 3 compatibility ok\n");
   }
 
-  // ---- 5. 版 3: ファイルヘッダの設定、ブロック統計、ステップ情報
-  std::printf("[5] 版 3 のメタ情報（設定・ブロック統計・ステップ）\n");
+  // ---- 5. version 3: settings in the file header, block statistics, step info
+  std::printf("[5] version 3 metadata (settings, block statistics, steps)\n");
   for (const char* nm : names) {
     bool f32 = std::string(nm).find("f32") != std::string::npos;
     auto r = load_raw(dir + "/" + nm + (f32 ? ".f32" : ".i32"));
@@ -348,7 +351,7 @@ int main(int argc, char** argv) {
       }
       CHECK(statok, "%s block stats", nm);
       CHECK(steps == sig, "%s steps %llu vs %llu", nm, (unsigned long long)steps, (unsigned long long)sig);
-      // ヘッダだけの走査でも同じ統計が取れる
+      // a header-only walk gives the same statistics
       std::vector<BlockHdr> hb;
       MemSrc m2{f.data(), f.size()};
       c.sd->open(m2.reader(true));
@@ -356,22 +359,22 @@ int main(int argc, char** argv) {
       bool same = hb.size() == blocks.size();
       for (size_t i = 0; same && i < hb.size(); ++i) same = std::memcmp(&hb[i].crcH, &blocks[i].second.crcH, 4) == 0;
       CHECK(same, "%s scan_blocks", nm);
-      std::printf("  %-16s %s σ0=%.3f  ブロック %zu  有意なステップ %llu  位置:", nm, mode ? "adapt k=6" : "fixed k=8", s0, blocks.size(),
+      std::printf("  %-16s %s sigma0=%.3f  blocks %zu  significant steps %llu  at:", nm, mode ? "adapt k=6" : "fixed k=8", s0, blocks.size(),
                   (unsigned long long)steps);
       for (size_t i = 0; i < steppos.size() && i < 8; ++i) std::printf(" %llu", (unsigned long long)steppos[i]);
-      std::printf("%s\n", steppos.size() > 8 ? " …" : "");
+      std::printf("%s\n", steppos.size() > 8 ? " ..." : "");
     }
   }
 
-  // ---- 6. 破損の理由・ブロック番号、寛容モード（破損ブロックを飛ばして続ける）、decode_range の異常フラグ
-  std::printf("[6] 破損の理由と寛容モード\n");
+  // ---- 6. corruption reason and block number, tolerant mode (skip corrupt blocks and continue), anomaly flags of decode_range
+  std::printf("[6] corruption reasons and tolerant mode\n");
   {
     EncConfig cfg;
     auto f = c.encode(raw, cfg);
     std::vector<size_t> bo;
     { size_t off = kFileHeaderV4; while (get_u32(&f[off]) != kTrailerMagic) { bo.push_back(off); off += kBlockHeaderV3 + get_u32(&f[off + 8]) + get_u32(&f[off + 12]); } bo.push_back(off); }
     const size_t nblk = bo.size() - 1;
-    // 無傷の基準
+    // intact reference
     std::vector<std::pair<uint64_t, uint32_t>> clean;
     { MemSrc m{f.data(), f.size()}; c.sd->open(m.reader(true)); c.sd->scan_anomalies([&](uint64_t i, uint32_t v) { clean.emplace_back(i, v); }); }
     struct Hit { uint64_t blk, base; uint32_t n; Fail r; };
@@ -387,13 +390,13 @@ int main(int argc, char** argv) {
       Fail want = Fail::None; bool payload = false;
       if (kind == 0) { t[bo[blk] + kBlockHeaderV3 + rng() % la] ^= 1; want = Fail::CrcA; payload = true; }
       else if (kind == 1) { t[bo[blk] + rng() % (kBlockHeaderV3 - 4)] ^= static_cast<uint8_t>(1u << (rng() % 8)); want = Fail::HeaderCrc; }
-      else if (kind == 2) {   // トレーラ。マジック 4 バイトが壊れるとトレーラと分からず「ヘッダの途中で切れた」= Truncated になる（従来どおり）
+      else if (kind == 2) {   // trailer. If the 4 magic bytes are damaged it is not recognized as a trailer: "cut inside a header" = Truncated (as before)
         size_t o = 4 + rng() % (kTrailer - 4);
         t[bo[nblk] + o] ^= static_cast<uint8_t>(1u << (rng() % 8)); want = Fail::TrailerCrc; blk = nblk;
       }
       else if (kind == 3) { t[bo[blk] + kBlockHeaderV3 + la + rng() % lb] ^= 1; want = Fail::CrcB; payload = true; }
       else if (kind == 4) { t[rng() % kFileHeaderV4] ^= static_cast<uint8_t>(1u << (rng() % 8)); want = Fail::FileHeader; }
-      else {   // A の破損 2 ブロック（寛容モードで両方飛ばす）
+      else {   // A damaged in 2 blocks (tolerant mode skips both)
         if (blk2 == blk) blk2 = (blk + 1) % nblk;
         t[bo[blk] + kBlockHeaderV3 + rng() % la] ^= 1;
         t[bo[blk2] + kBlockHeaderV3 + rng() % get_u32(&f[bo[blk2] + 8])] ^= 1;
@@ -403,14 +406,14 @@ int main(int argc, char** argv) {
       bool op = c.sd->open(m.reader(true));
       if (want == Fail::FileHeader) { CHECK(!op && c.sd->fail_reason() == Fail::FileHeader, "file header reason"); ++nreason; continue; }
       CHECK(op, "open k=%d", k);
-      // 厳格モード（既定）: 全件復元で止まり、理由とブロック番号が分かる
+      // strict mode (default): full decode stops, and the reason and block number are known
       c.sd->set_corrupt_handler(nullptr, nullptr);
       bool ok = c.sd->decode_blocks([](uint64_t, const uint32_t*, uint32_t) {});
       bool r_ok = !ok && c.sd->status() == Status::Corrupt && c.sd->fail_reason() == want && c.sd->fail_block() == blk;
       CHECK(r_ok, "reason k=%d kind=%d: %s blk %llu (want %s blk %zu)", k, kind, fail_name(c.sd->fail_reason()),
             (unsigned long long)c.sd->fail_block(), fail_name(want), blk);
       nreason += r_ok;
-      // 寛容モード: ペイロード破損だけ飛ばして終端まで行く。ほかのブロックの値は正しい
+      // tolerant mode: skips payload corruption only and reaches the end. Values of the other blocks are correct
       hits.clear();
       c.sd->set_corrupt_handler(handler, nullptr);
       size_t wrong = 0, seen = 0;
@@ -426,7 +429,7 @@ int main(int argc, char** argv) {
                     c.sd->skipped_blocks() == nh;
         CHECK(good, "tolerant k=%d kind=%d ok=%d hits=%zu wrong=%zu seen=%zu end=%s", k, kind, ok, hits.size(), wrong, seen, sname(c.sd->end_status()));
         ntol += good;
-        if (kind == 0) {   // A の破損: scan は既定では気付かない（A を読まない）。set_verify_a で crcA だけ検査すれば検出して飛ばせる
+        if (kind == 0) {   // A corruption: scan does not notice by default (does not read A). With set_verify_a it checks crcA only, detects and skips
           c.sd->set_corrupt_handler(nullptr, nullptr);
           c.sd->scan_anomalies([](uint64_t, uint32_t) {});
           CHECK(c.sd->status() == Status::Ok, "scan without verify_a k=%d", k);
@@ -442,7 +445,7 @@ int main(int argc, char** argv) {
                 c.sd->end_status() == Status::Ok, "verify_a tolerant k=%d", k);
           c.sd->set_verify_a(false);
         }
-        if (kind == 3) {   // B の破損は scan でも飛ばせる。残りの異常は無傷の基準から該当ブロックを除いたもの
+        if (kind == 3) {   // B corruption can be skipped by scan too. The remaining anomalies are the reference minus that block
           hits.clear();
           std::vector<std::pair<uint64_t, uint32_t>> got, exp;
           for (auto& a : clean) if (a.first / kBlock != blk) exp.push_back(a);
@@ -455,7 +458,7 @@ int main(int argc, char** argv) {
       }
       c.sd->set_corrupt_handler(nullptr, nullptr);
     }
-    // decode_range の異常フラグ（is_b）は scan の異常位置と一致
+    // anomaly flags (is_b) of decode_range match the anomaly positions from scan
     {
       MemSrc m{f.data(), f.size()}; c.sd->open(m.reader(true));
       std::vector<uint8_t> isb(raw.size(), 0);
@@ -471,9 +474,9 @@ int main(int argc, char** argv) {
       }
       CHECK(bad == 0, "is_b mismatch %d", bad);
     }
-    std::printf("  理由とブロック番号が正しい %d 件、寛容モードで破損ブロックだけ飛ばして他が正しい %d 件、decode_range の異常フラグ 200 範囲一致\n", nreason, ntol);
+    std::printf("  reason and block number correct in %d, tolerant mode skips only the corrupt blocks with the rest correct in %d, decode_range anomaly flags match in 200 ranges\n", nreason, ntol);
   }
 
-  std::printf(g_fail ? "結果: 失敗 %d 件\n" : "結果: すべて合格\n", g_fail);
+  std::printf(g_fail ? "result: %d FAILED\n" : "result: all passed\n", g_fail);
   return g_fail ? 1 : 0;
 }

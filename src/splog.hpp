@@ -1,3 +1,25 @@
+// splog.hpp - lossless log with a built-in anomaly index (C++17 single header, zero allocation)
+//
+// Input:  a time series of int32_t or float (IEEE 754 binary32).
+// Output: one byte sequence made of blocks (4,096 points by default), each holding
+//           Stream A (mainline: first difference, zigzag -> byte shuffle -> zstd)
+//           Stream B (anomaly index: in-block gaps as varint + raw 4-byte values (shuffled) -> zstd)
+//         Each block header stores the lengths of A and B, so B can be read without
+//         decompressing A at all.
+//
+// Losslessness: values are mapped to uint32 by an order-preserving map (float: flip by sign,
+//         int32: offset binary), and residuals are differences mod 2^32. Floating-point math is used
+//         only to decide which points go to B; the decoder uses only the positions in B, so
+//         decoding is always bit-exact (including NaN, +-0, +-Inf and subnormals). Old logs stay
+//         readable even if the detector changes in the future.
+//
+// Zero allocation: Encoder / Decoder hold only fixed-size arrays, and the zstd contexts live in a
+//         caller-supplied workspace via ZSTD_initStaticCCtx / ZSTD_initStaticDCtx.
+//         No heap allocation from init on (init included).
+//
+// Depends on: zstd (uses the ZSTD_STATIC_LINKING_ONLY API).
+//
+// (日本語)
 // splog.hpp — 異常索引付き・完全可逆ログ（C++17 単一ヘッダ、ゼロアロケーション）
 //
 // 入力: int32_t または float（IEEE754 binary32）の時系列。
@@ -35,27 +57,27 @@ namespace splog {
 
 enum class DType : uint8_t { I32 = 1, F32 = 2 };
 
-constexpr uint32_t kBlock = 4096;          // 1 ブロックの最大点数
-constexpr int kHist = 4;                   // 本線履歴
-constexpr int kM = 3;                      // 最大スパイク長
-constexpr int kL = 3;                      // 復帰確認点数
-constexpr int kWarm = 64;                  // σ0 推定に使う先頭点数
-constexpr int kRing = 8;                   // 先読みリング（M+L=6 点以上、2 の冪）
+constexpr uint32_t kBlock = 4096;          // maximum points per block
+constexpr int kHist = 4;                   // mainline history
+constexpr int kM = 3;                      // maximum spike length
+constexpr int kL = 3;                      // points needed to confirm a return
+constexpr int kWarm = 64;                  // leading points used to estimate sigma0
+constexpr int kRing = 8;                   // look-ahead ring (at least M+L=6 points, power of two)
 constexpr uint32_t kFileHeader = 16;
-constexpr uint32_t kBlockHeaderV1 = 20;    // 版 1（チェックサムなし）
-constexpr uint32_t kBlockHeaderV2 = 32;    // 版 2: + crcA, crcB, crcH
-constexpr uint32_t kBlockHeaderV3 = 64;    // 版 3: + ブロック番号、本線の min/max/mean、ステップ情報
-constexpr uint32_t kFileHeaderV3 = 48;     // 版 3: + エンコーダ設定（k, adaptive, σ0, M, L, ...）
-constexpr uint32_t kFileHeaderV4 = 256;    // 版 4: + 系列の情報（元の型、小数の桁、開始時刻、周期、単位、名前）
-constexpr double kStepRule = 2.0;          // 有意なステップ = 新しい水準が L 点続き、跳びが kStepRule·Δ 以上
-constexpr uint32_t kTrailer = 24;          // 版 2 の終端: magic, ブロック数, 総点数, 連鎖 CRC, 自身の CRC
-constexpr uint32_t kTrailerMagic = 0x454C5053u;   // "SPLE"（ブロックの n ≤ 4096 と衝突しない）
+constexpr uint32_t kBlockHeaderV1 = 20;    // version 1 (no checksums)
+constexpr uint32_t kBlockHeaderV2 = 32;    // version 2: + crcA, crcB, crcH
+constexpr uint32_t kBlockHeaderV3 = 64;    // version 3: + block number, mainline min/max/mean, step info
+constexpr uint32_t kFileHeaderV3 = 48;     // version 3: + encoder settings (k, adaptive, sigma0, M, L, ...)
+constexpr uint32_t kFileHeaderV4 = 256;    // version 4: + series info (source type, decimal digits, start time, period, unit, name)
+constexpr double kStepRule = 2.0;          // significant step = the new level holds for L points and the jump is >= kStepRule * delta
+constexpr uint32_t kTrailer = 24;          // version 2 trailer: magic, block count, total points, chained CRC, own CRC
+constexpr uint32_t kTrailerMagic = 0x454C5053u;   // "SPLE" (cannot collide with a block's n <= 4096)
 constexpr uint32_t kMagic = 0x474C5053u;   // "SPLG"
-constexpr uint8_t kVersion = 4;           // 既定で書き出す版（1〜3 も読める・書ける）
+constexpr uint8_t kVersion = 4;           // version written by default (1-3 can also be read and written)
 
-// ------------------------------------------------------------------ CRC32C（Castagnoli）
-// ソフトウェア版は slice-by-8（表 8 KiB は constexpr で静的に生成、確保なし）。
-// x86 で SSE4.2、ARMv8 で CRC 拡張が有効なビルドでは専用命令を使う（結果は同一）。
+// ------------------------------------------------------------------ CRC32C (Castagnoli)
+// The software version is slice-by-8 (the 8 KiB table is generated statically by constexpr, no allocation).
+// Builds with SSE4.2 on x86 or the CRC extension on ARMv8 use the dedicated instructions (same result).
 namespace detail {
 struct Crc32cTable {
   uint32_t t[8][256];
@@ -121,22 +143,22 @@ inline const char* crc32c_impl() {
 }
 
 
-// ------------------------------------------------------------------ 値 <-> 整数領域
+// ------------------------------------------------------------------ value <-> integer domain
 inline uint32_t to_dom(uint32_t raw, DType t) {
   if (t == DType::F32) return (raw & 0x80000000u) ? ~raw : (raw | 0x80000000u);
-  return raw ^ 0x80000000u;                       // int32 のオフセットバイナリ
+  return raw ^ 0x80000000u;                       // int32 offset binary
 }
 inline uint32_t from_dom(uint32_t d, DType t) {
   if (t == DType::F32) return (d & 0x80000000u) ? (d & 0x7FFFFFFFu) : ~d;
   return d ^ 0x80000000u;
 }
-inline uint32_t zigzag(uint32_t diff) {            // diff は mod 2^32 の差
+inline uint32_t zigzag(uint32_t diff) {            // diff is a difference mod 2^32
   int32_t s = static_cast<int32_t>(diff);
   return (static_cast<uint32_t>(s) << 1) ^ static_cast<uint32_t>(s >> 31);
 }
 inline uint32_t unzigzag(uint32_t z) { return (z >> 1) ^ (0u - (z & 1u)); }
 
-inline void put_u32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }   // リトルエンディアン前提
+inline void put_u32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }   // assumes little-endian
 inline uint32_t get_u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 
 inline void shuffle4(const uint32_t* src, uint32_t n, uint8_t* dst) {
@@ -152,20 +174,20 @@ inline void unshuffle4(const uint8_t* src, uint32_t n, uint32_t* dst) {
   }
 }
 
-// ------------------------------------------------------------------ 形式の共通部（両デコーダで共有）
-inline double raw_value(uint32_t raw, DType t) {     // 生の 4 バイト → 数値（比較・統計用）
+// ------------------------------------------------------------------ common format parts (shared by both decoders)
+inline double raw_value(uint32_t raw, DType t) {     // raw 4 bytes -> number (for comparison and statistics)
   if (t == DType::F32) { float f; std::memcpy(&f, &raw, 4); return static_cast<double>(f); }
   return static_cast<double>(static_cast<int32_t>(raw));
 }
 
-// 系列の情報（版 4）。値の意味と時間軸を記録する。圧縮・分離そのものには使わない。
-//   src        … 元データの型。I16/U16 は I32 に、F64 は F32 に入れる（F64 は値が変わるなら lossy）
-//   scale_exp  … 実際の値 = 格納した整数 × 10^scale_exp（10 進の小数を整数で無損失に持つとき負）
-//   lossy      … 格納値が元の値と一致しない点がある（lossy_count 点、最大の絶対誤差 max_abs_error）
-//   時刻       … i 番目の点の時刻 = start_unix_ns + i·period_s。irregular_count は間隔が周期から
-//                1% 以上ずれた箇所の数。最初の 4 箇所は「錨」（その点の実際の時刻）を持ち、その後ろは
-//                錨 + (i − 錨の index)·period_s で正確に戻る。5 箇所目（first_irregular）から先は近似。
-//                tz_offset_min は表示用の時差
+// Series info (version 4). Records what the values mean and the time axis. Not used for compression or separation.
+//   src        ... source data type. I16/U16 are stored as I32, F64 as F32 (F64 is lossy if values change)
+//   scale_exp  ... real value = stored integer x 10^scale_exp (negative when decimals are held losslessly as integers)
+//   lossy      ... some stored values differ from the source (lossy_count points, largest absolute error max_abs_error)
+//   time       ... time of point i = start_unix_ns + i * period_s. irregular_count is the number of intervals that
+//                differ from the period by 1% or more. The first 4 have an "anchor" (the real time at that point);
+//                after an anchor, anchor + (i - anchor index) * period_s is exact. From the 5th (first_irregular) on, approximate.
+//                tz_offset_min is the UTC offset for display
 enum class SrcType : uint8_t { Unknown = 0, I32 = 1, F32 = 2, I16 = 3, U16 = 4, F64 = 5, Text = 6 };
 struct SeriesMeta {
   SrcType src = SrcType::Unknown;
@@ -173,19 +195,19 @@ struct SeriesMeta {
   bool lossy = false, has_start = false, has_period = false, tz_naive = false;
   int16_t tz_offset_min = 0;
   uint32_t lossy_count = 0, irregular_count = 0;
-  uint64_t first_irregular = 0;   // 錨で表せなかった最初のずれの後ろの点（irregular_count > n_anchors のとき。ここから先の時刻は近似）
+  uint64_t first_irregular = 0;   // point after the first jump no anchor covers (when irregular_count > n_anchors; times from here on are approximate)
   static constexpr int kAnchors = 4;
   uint8_t n_anchors = 0;
   uint64_t anchor_index[kAnchors] = {};
   int64_t anchor_ns[kAnchors] = {};
   double period_s = 0, max_abs_error = 0;
   int64_t start_unix_ns = 0;
-  char unit[24] = {};   // UTF-8、NUL 終端（最大 23 B）
-  char name[64] = {};   // UTF-8、NUL 終端（最大 63 B）
+  char unit[24] = {};   // UTF-8, NUL-terminated (up to 23 B)
+  char name[64] = {};   // UTF-8, NUL-terminated (up to 63 B)
 };
 
-// ファイルの情報（版 3 以降はエンコーダ設定も持つ。版 1/2 では設定は不明＝has_config=false。
-// 版 4 は系列の情報も持つ＝has_meta）
+// File info (version 3+ also carries the encoder settings; for versions 1/2 they are unknown, has_config=false.
+// Version 4 also carries the series info, has_meta)
 struct FileInfo {
   int version = 0;
   DType dtype = DType::I32;
@@ -198,7 +220,7 @@ struct FileInfo {
   bool has_meta = false;
   SeriesMeta meta{};
 };
-// 先頭 16 B を見て、ファイルヘッダ全体の長さを返す（0 なら不正）
+// Looks at the first 16 B and returns the length of the whole file header (0 if invalid)
 inline uint32_t file_header_len(const uint8_t* h) {
   if (get_u32(h) != kMagic) return 0;
   if (h[4] == 1 || h[4] == 2) return kFileHeader;
@@ -206,7 +228,7 @@ inline uint32_t file_header_len(const uint8_t* h) {
   if (h[4] == 4) return kFileHeaderV4;
   return 0;
 }
-// ファイルヘッダ全体（file_header_len バイト）を検査して読む
+// Checks and reads the whole file header (file_header_len bytes)
 inline bool parse_file_header(const uint8_t* h, FileInfo& fi) {
   fi = FileInfo{};
   fi.header_len = file_header_len(h);
@@ -245,7 +267,7 @@ inline bool parse_file_header(const uint8_t* h, FileInfo& fi) {
   }
   return true;
 }
-// 系列の情報を版 4 のファイルヘッダ（256 B）の 48〜251 に書く（CRC は呼び出し側）
+// Writes the series info into bytes 48-251 of the version 4 file header (256 B); the caller writes the CRC
 inline void put_series_meta(uint8_t* h, const SeriesMeta& m) {
   std::memcpy(h + 48, &m.period_s, 8); std::memcpy(h + 56, &m.start_unix_ns, 8);
   h[64] = static_cast<uint8_t>(m.src);
@@ -260,14 +282,14 @@ inline void put_series_meta(uint8_t* h, const SeriesMeta& m) {
   h[67] = m.n_anchors;
   for (int k = 0; k < SeriesMeta::kAnchors; ++k) { std::memcpy(h + 184 + 16 * k, &m.anchor_index[k], 8); std::memcpy(h + 192 + 16 * k, &m.anchor_ns[k], 8); }
 }
-inline uint32_t block_header_len(int ver) { return ver == 1 ? kBlockHeaderV1 : ver == 2 ? kBlockHeaderV2 : kBlockHeaderV3; }   // 版 4 のブロックは版 3 と同じ
+inline uint32_t block_header_len(int ver) { return ver == 1 ? kBlockHeaderV1 : ver == 2 ? kBlockHeaderV2 : kBlockHeaderV3; }   // version 4 blocks are the same as version 3
 
-// ブロックヘッダの中身。版 3 では本線（A）の統計とステップ情報も入る（has_stats）。
-//   min_raw / max_raw … 本線の最小・最大（生の 4 バイト。float は IEEE の全順序で比較、NaN は端に来る）
-//   mean             … 本線の平均（double。本線が 0 点なら NaN）
-//   nsteps           … 有意なステップの数。step_pos はそのうち跳びが最大のもののブロック内位置（なければ 0xFFFF）、
-//                      step_delta はその跳び（値の単位）
-// B を含めた全体の min/max は、B の値（scan で得られる）と合わせれば出せる。
+// Block header contents. Version 3 also carries mainline (A) statistics and step info (has_stats).
+//   min_raw / max_raw ... mainline min / max (raw 4 bytes; floats compare in IEEE total order, NaN at the ends)
+//   mean             ... mainline mean (double; NaN if the mainline has 0 points)
+//   nsteps           ... number of significant steps. step_pos is the in-block position of the largest jump (0xFFFF if none),
+//                      step_delta is that jump (in value units)
+// The overall min/max including B follows from these plus the B values (available from scan).
 struct BlockHdr {
   uint32_t n = 0, nb = 0, la = 0, lb = 0, flags = 0, crcA = 0, crcB = 0, crcH = 0;
   bool has_stats = false;
@@ -275,7 +297,7 @@ struct BlockHdr {
   double mean = 0;
   float step_delta = 0;
 };
-// ブロックヘッダ（block_header_len(ver) バイト）を検査して読む。false は破損。
+// Checks and reads a block header (block_header_len(ver) bytes). false means corrupt.
 inline bool parse_block_header(const uint8_t* h, int ver, BlockHdr& b) {
   b = BlockHdr{};
   b.n = get_u32(h); b.nb = get_u32(h + 4); b.la = get_u32(h + 8); b.lb = get_u32(h + 12); b.flags = get_u32(h + 16);
@@ -296,22 +318,22 @@ inline bool parse_block_header(const uint8_t* h, int ver, BlockHdr& b) {
   return !(b.n == 0 || b.n > kBlock || b.nb > b.n || b.flags > 3);
 }
 
-// ------------------------------------------------------------------ 分離器
-// Sink が step(index, raw, ref_raw) を持っていれば、有意なステップのたびに呼ぶ（なくてもよい）。
+// ------------------------------------------------------------------ detector
+// If Sink has step(index, raw, ref_raw), it is called at each significant step (optional).
 template <class S, class = void> struct has_step_hook : std::false_type {};
 template <class S>
 struct has_step_hook<S, std::void_t<decltype(std::declval<S&>().step(uint64_t(), uint32_t(), uint32_t()))>> : std::true_type {};
 
 struct SepConfig {
   DType dtype = DType::I32;
-  bool adaptive = false;   // false: Δ = k·σ0（センサー向け既定） / true: Δ = k·EWMA（スペクトル・ポアソン雑音向け）
+  bool adaptive = false;   // false: delta = k * sigma0 (default, for sensors) / true: delta = k * EWMA (for spectra, Poisson noise)
   double k = 8.0;
-  double sigma0 = 0.0;     // >0 なら推定を省略（先頭 64 点の待ちが無くなる）
+  double sigma0 = 0.0;     // if > 0, skip the estimate (no wait for the first 64 points)
 };
 
-// 1パス・固定先読みの分離器。Sink は a(index, raw) と b(index, raw) を持つ。
-// 呼ばれる順序は index の昇順で、各 index ちょうど 1 回。
-// 状態は固定長（約 0.4 KB、うち 256 B は σ0 推定用の先頭 64 点。sigma0 指定時は不要）。
+// One-pass detector with a fixed look-ahead. Sink has a(index, raw) and b(index, raw).
+// They are called in ascending index order, exactly once per index.
+// Fixed-size state (about 0.4 KB, of which 256 B hold the first 64 points for the sigma0 estimate; not needed if sigma0 is given).
 template <class Sink>
 class Separator {
  public:
@@ -336,12 +358,12 @@ class Separator {
     while (i_ < nin_) decide(s);
   }
   double sigma0() const { return sigma0_; }
-  uint64_t steps() const { return nstep_; }              // 履歴リセットの回数（小さな未検出スパイクでも起きる）
-  uint64_t significant_steps() const { return nsig_; }   // 有意なステップの回数
+  uint64_t steps() const { return nstep_; }              // number of history resets (small undetected spikes also cause them)
+  uint64_t significant_steps() const { return nsig_; }   // number of significant steps
 
  private:
   void start(Sink& s) {
-    // 先頭点の 2 次差分の MAD から σ0（Python 版と同じ式・同じ演算順）
+    // sigma0 from the MAD of the second differences of the leading points (same formula and order of operations as the Python version)
     int nd = static_cast<int>(nwarm_) - 2;
     if (nd > 0) {
       double d2[kWarm], ad[kWarm];
@@ -378,7 +400,7 @@ class Separator {
       decide(s);
     }
   }
-  // よくある「本線にそのまま乗る」場合だけをインラインで処理する（判定は decide と同一）
+  // Handles inline only the common case "goes straight onto the mainline" (same decision as decide)
   inline bool fast_accept(Sink& s) {
     const uint32_t raw = at(i_);
     const int64_t v = domi(raw);
@@ -386,7 +408,7 @@ class Separator {
     const double p = v1d_ + static_cast<double>(gap) * slope_;
     const double r = std::fabs(static_cast<double>(v) - p);
     const double D = dcur();
-    if (!(r <= (gap == 1 ? D : tol(D, gap)))) return false;   // tol(D,1) == D（D*1.0）
+    if (!(r <= (gap == 1 ? D : tol(D, gap)))) return false;   // tol(D,1) == D (D*1.0)
     hpush(static_cast<int64_t>(i_), v);
     if (cfg_.adaptive) ewma_ += (1.0 / 64) * (std::min(r, 4 * D) - ewma_);
     s.a(i_, raw);
@@ -394,8 +416,8 @@ class Separator {
     return true;
   }
   double dcur() const { return cfg_.adaptive ? cfg_.k * (ewma_ / 0.8) : dfixed_; }
-  // 本線履歴は 4 点のリング。外挿に使うのは最古 (i0,v0) と最新 (i1,v1) だけなので、
-  // 履歴が変わったときに傾きを 1 回だけ計算してキャッシュする（Python 版と同じ演算・同じ丸め）。
+  // The mainline history is a ring of 4 points. Extrapolation uses only the oldest (i0,v0) and newest (i1,v1),
+  // so the slope is computed once when the history changes and cached (same operations and rounding as the Python version).
   void hrecalc() {
     int64_t i0 = hidx_[hpos_], v0 = hval_[hpos_];
     int last = (hpos_ + kHist - 1) & (kHist - 1);
@@ -414,19 +436,19 @@ class Separator {
     hpos_ = 0;
     i1_ = j; slope_ = 0.0; v1d_ = static_cast<double>(v);
   }
-  // 位置 j の外挿値と経過点数（スパイクで飛んだ分も含む）
+  // extrapolated value at position j and the number of points elapsed (including those skipped by a spike)
   double pred(int64_t j, int64_t& gap) const {
     gap = j - i1_;
     return v1d_ + static_cast<double>(j - i1_) * slope_;
   }
   static double tol(double D, int64_t gap) { return D * (1.0 + 0.25 * static_cast<double>(gap - 1)); }
 
-  // i_ の点を確定させる。非終端では i_..i_+5 がリングにある。終端では nin_ が総点数。
+  // Decides point i_. When not at the end, i_..i_+5 are in the ring. At the end, nin_ is the total point count.
   void decide(Sink& s) {
     const int64_t i = static_cast<int64_t>(i_);
     const uint32_t raw = at(i_);
     const int64_t v = domi(raw);
-    if (i == 0) {                                    // 先頭点は無条件で本線
+    if (i == 0) {                                    // the first point always goes to the mainline
       hreset(0, v);
       hpush(0, v);
       if (cfg_.adaptive) ewma_ += (1.0 / 64) * (0.0 - ewma_);
@@ -447,7 +469,7 @@ class Separator {
     }
     int spike = 0;
     for (int m = 1; m <= kM; ++m) {
-      if (static_cast<uint64_t>(i + m + kL - 1) >= nin_) break;   // 先読みが終端を超える
+      if (static_cast<uint64_t>(i + m + kL - 1) >= nin_) break;   // look-ahead would pass the end
       bool ok = true;
       for (int t = 0; t < kL; ++t) {
         int64_t j = i + m + t, g;
@@ -458,15 +480,15 @@ class Separator {
     }
     if (spike) {
       for (int t = 0; t < spike; ++t) s.b(i_ + t, at(i_ + t));
-      for (int t = 0; t < kL; ++t) {                 // 復帰を確認した L 点はそのまま本線へ
+      for (int t = 0; t < kL; ++t) {                 // the L points that confirmed the return go straight to the mainline
         uint64_t j = i_ + spike + t;
         hpush(static_cast<int64_t>(j), domi(at(j)));
         s.a(j, at(j));
       }
       i_ += spike + kL;
-    } else {                                         // ステップ: 追従して履歴をリセット
-      // 有意なステップの判定（B の判定には影響しない。統計とサマリ用）:
-      //   新しい水準が続く L 点で保たれ（傾き 0 の外挿で許容幅内）、かつ跳びが kStepRule·Δ 以上
+    } else {                                         // step: follow it and reset the history
+      // Significant step (does not affect the B decision; for statistics and the summary):
+      //   the new level holds over the next L points (within tolerance of a zero-slope extrapolation) and the jump is >= kStepRule * delta
       double mh = 0;
       for (int t = 0; t < kHist; ++t) mh += static_cast<double>(hval_[t]);
       mh /= kHist;
@@ -502,45 +524,45 @@ class Separator {
   double sigma0_ = 1.0, ewma_ = 0.8, dfixed_ = 8.0;
 };
 
-// ------------------------------------------------------------------ 出力先
-// write(user, p, n) が false を返したらエラー。ブロックごとに数回呼ばれる。
+// ------------------------------------------------------------------ output sink
+// write(user, p, n) returning false is an error. Called a few times per block.
 struct Writer {
   bool (*write)(void* user, const void* p, size_t n) = nullptr;
   void* user = nullptr;
 };
 
-// ------------------------------------------------------------------ エンコーダ
+// ------------------------------------------------------------------ encoder
 struct EncConfig {
   SepConfig sep{};
-  bool separate = true;  // false にすると全点を A に入れる（ベースライン d1+shuffle+zstd と同じ）
+  bool separate = true;  // false puts every point in A (same as the baseline d1+shuffle+zstd)
   int level = 3;
-  bool checksum = true;  // false: 版 1（チェックサムなし。比較・互換用）
-  int version = 4;       // checksum=true のときの版: 4（既定。3 ＋系列の情報）、3（統計・設定入り）、2
-  SeriesMeta meta{};     // 版 4 のヘッダに書く系列の情報
+  bool checksum = true;  // false: version 1 (no checksums; for comparison and compatibility)
+  int version = 4;       // version when checksum=true: 4 (default; 3 + series info), 3 (statistics and settings), 2
+  SeriesMeta meta{};     // series info written into the version 4 header
 };
 
-// ファイルヘッダ（16 B）: "SPLG", 版, 型, 予約×2, ブロック点数, [版 2] crc32c(先頭 12 B)
-// ブロックヘッダ（版 1: 20 B / 版 2: 32 B）:
-//   n, nB, lenA, lenB, flags(bit0: A 非圧縮, bit1: B 非圧縮)
-//   [版 2] crcA = crc32c(A の圧縮バイト), crcB = crc32c(B の圧縮バイト), crcH = crc32c(ヘッダ先頭 28 B)
-// 終端トレーラ（版 2、24 B）: "SPLE", ブロック数, 総点数(u64), 連鎖 CRC(全ブロックの crcH を順に), crc32c(先頭 20 B)
-// B の平文: varint(ブロック内間隔) × nB ‖ 生値 4B × nB をバイトシャッフル
+// File header (16 B): "SPLG", version, type, reserved x2, points per block, [v2] crc32c(first 12 B)
+// Block header (v1: 20 B / v2: 32 B):
+//   n, nB, lenA, lenB, flags(bit0: A stored uncompressed, bit1: B stored uncompressed)
+//   [v2] crcA = crc32c(compressed A), crcB = crc32c(compressed B), crcH = crc32c(first 28 B of the header)
+// Trailer (v2, 24 B): "SPLE", block count, total points (u64), chained CRC (crcH of all blocks in order), crc32c(first 20 B)
+// B plaintext: varint(in-block gap) x nB || raw values 4 B x nB, byte-shuffled
 class Encoder {
  public:
   static constexpr size_t kMaxA = kBlock * 4;
-  static constexpr size_t kMaxB = kBlock * 2 + kBlock * 4;   // 間隔は 4095 以下なので varint 2 B 以下
+  static constexpr size_t kMaxB = kBlock * 2 + kBlock * 4;   // gaps are <= 4095, so a varint is at most 2 B
   static constexpr size_t kCapA = ZSTD_COMPRESSBOUND(kMaxA);
   static constexpr size_t kCapB = ZSTD_COMPRESSBOUND(kMaxB);
 
-  // zstd の作業領域（呼び出し側が確保して init に渡す）
-  // 圧縮パラメータは「16 KiB 以下の入力」向けの段（windowLog 14）に固定する。
-  // B の平文は最悪 24 KiB になりうるが、窓が 16 KiB になるだけで正しく圧縮できる。
-  // これで level 3 の作業領域が 542 KB → 284 KB に縮む。
+  // zstd workspace (allocated by the caller and passed to init)
+  // Compression parameters are fixed to the tier for inputs <= 16 KiB (windowLog 14).
+  // B plaintext can reach 24 KiB in the worst case, but that only limits the window to 16 KiB; it still compresses correctly.
+  // This shrinks the level 3 workspace from 542 KB to 284 KB.
   static ZSTD_parameters zparams(int level) { return ZSTD_getParams(level, kMaxA, 0); }
   static size_t zstd_workspace_size(int level) {
     return ZSTD_estimateCCtxSize_usingCParams(zparams(level).cParams);
   }
-  // Encoder オブジェクト自体の大きさ（固定長バッファを含む）
+  // size of the Encoder object itself (including the fixed buffers)
   static constexpr size_t object_size();
 
   bool init(const EncConfig& c, void* zstd_ws, size_t ws_size, Writer w) {
@@ -565,8 +587,8 @@ class Encoder {
     total_ = 0; total_in_ = 0; nb_total_ = 0; bytes_ = 0; nblocks_ = 0; chain_ = 0;
     ver_ = !c.checksum ? 1 : (c.version == 2 ? 2 : c.version == 3 ? 3 : 4);
     hdr_written_ = false;
-    // 版 3 のファイルヘッダには実際に使った σ0 を書くので、最初のブロックを書く直前まで遅らせる
-    // （σ0 の推定は先頭 64 点で終わり、最初のブロックは 4,096 点で出るので、ヘッダの遅れは実質ない）。
+    // The version 3 file header records the sigma0 actually used, so it is delayed until just before the first block
+    // (the sigma0 estimate finishes after 64 points and the first block comes out at 4,096, so there is no real delay).
     return ver_ >= 3 ? true : write_file_header();
   }
   bool push(const void* samples, size_t n) {
@@ -666,7 +688,7 @@ class Encoder {
     ++nb_total_;
     if (++cnt_ == kBlock) flush();
   }
-  // 圧縮して小さくならなければ平文で置く
+  // store as plaintext if compression does not make it smaller
   size_t pack(const uint8_t* src, size_t n, uint8_t* dst, size_t cap, bool& stored) {
     stored = true;
     if (n == 0) return 0;
@@ -728,7 +750,7 @@ class Encoder {
   uint32_t nblocks_ = 0, chain_ = 0;
   int ver_ = 3;
   bool hdr_written_ = false;
-  uint32_t mind_ = 0xFFFFFFFFu, maxd_ = 0, nstepb_ = 0, steppos_ = 0xFFFF;   // 版 3 のブロック統計
+  uint32_t mind_ = 0xFFFFFFFFu, maxd_ = 0, nstepb_ = 0, steppos_ = 0xFFFF;   // version 3 block statistics
   double sum_ = 0, stepdelta_ = 0;
   uint32_t cnt_ = 0, na_ = 0, nb_ = 0, ngap_ = 0, prev_ = 0;
   int32_t lastb_ = -1;
@@ -741,13 +763,13 @@ class Encoder {
 };
 constexpr size_t Encoder::object_size() { return sizeof(Encoder); }
 
-// ------------------------------------------------------------------ デコーダ
-// 読み終えたあとの状態。版 2 では次の 3 つを区別する。
-//   Ok        … 終端トレーラまで揃い、全 CRC が一致
-//   Truncated … 途中で切れている（電源断など）。切れる前の完全なブロックは正しく返す
-//   Corrupt   … CRC 不一致や矛盾。そのブロック以降は返さない
-// 版 1 のファイルは検査情報がないので、構造が読めれば Ok になる。
-enum class Status { Ok, Truncated, Corrupt, IoError };   // IoError はストリーム版のみ（読み込み失敗・seek 不可）
+// ------------------------------------------------------------------ decoder
+// State after reading. Version 2 distinguishes these three:
+//   Ok        ... everything up to the trailer is present and every CRC matches
+//   Truncated ... cut off midway (power loss etc.). Complete blocks before the cut are returned correctly
+//   Corrupt   ... CRC mismatch or inconsistency. That block and later ones are not returned
+// A version 1 file has no check data, so it is Ok if the structure can be read.
+enum class Status { Ok, Truncated, Corrupt, IoError };   // IoError only in the stream decoder (read failure, cannot seek)
 
 class Decoder {
  public:
@@ -757,7 +779,7 @@ class Decoder {
     dctx_ = ZSTD_initStaticDCtx(zstd_ws, ws_size);
     return dctx_ != nullptr && ws_size >= zstd_workspace_size();
   }
-  // ファイル全体（メモリ上）を開く。版 1 と版 2 を読める。
+  // Opens a whole file in memory. Reads versions 1 and 2.
   bool open(const uint8_t* data, size_t len) {
     data_ = data; len_ = len; status_ = Status::Corrupt;
     if (len < kFileHeader) return false;
@@ -771,11 +793,11 @@ class Decoder {
   DType dtype() const { return dtype_; }
   int version() const { return ver_; }
   const FileInfo& info() const { return info_; }
-  Status status() const { return status_; }   // 直前の scan_anomalies / decode_all の結果
+  Status status() const { return status_; }   // result of the last scan_anomalies / decode_all
 
-  // Stream B だけを読み、異常点を f(全体インデックス, 生の 4 バイト値) で返す。A は展開しない。
-  // 版 2 ではヘッダと B の CRC を検査する（A は読まないので A の破損はここでは検出しない）。
-  // 戻り値: Ok か Truncated なら true（Truncated でも切れる前の異常は全部返している）。
+  // Reads only stream B and returns the anomalies as f(global index, raw 4-byte value). A is not decompressed.
+  // Version 2 checks the header and B CRCs (A is not read, so corruption in A is not detected here).
+  // Returns true for Ok or Truncated (with Truncated, all anomalies before the cut have been returned).
   template <class F>
   bool scan_anomalies(F&& f) {
     size_t off = info_.header_len;
@@ -789,8 +811,8 @@ class Decoder {
     }
     return status_ != Status::Corrupt;
   }
-  // 全件復元。out に生の 4 バイト値を書き、点数を返す。
-  // Corrupt なら SIZE_MAX。Truncated なら切れる前の完全なブロックぶんの点数を返す（status() で確認）。
+  // Decodes everything. Writes raw 4-byte values to out and returns the point count.
+  // SIZE_MAX if Corrupt. If Truncated, returns the points of the complete blocks before the cut (check status()).
   size_t decode_all(uint32_t* out, size_t cap) {
     size_t off = info_.header_len, total = 0;
     Walk w;
@@ -818,7 +840,7 @@ class Decoder {
   struct Walk { Blk b; uint32_t nblocks = 0; uint64_t total = 0; uint32_t chain = 0; bool started = false; };
   bool fail() { status_ = Status::Corrupt; return false; }
 
-  // 次のブロックを読む。終端・切れ・破損では false を返し status_ を決める。
+  // Reads the next block. Returns false at the end, a cut or corruption, and sets status_.
   bool next(size_t off, Walk& w) {
     if (!w.started) { w = Walk{}; w.started = true; status_ = Status::Ok; }
     else { ++w.nblocks; w.total += w.b.n; }
@@ -828,8 +850,8 @@ class Decoder {
       if (!header_v1(off, w.b)) return fail();
       return true;
     }
-    // 版 2 / 3
-    if (rem == 0) { status_ = Status::Truncated; return false; }          // トレーラなし
+    // versions 2 / 3
+    if (rem == 0) { status_ = Status::Truncated; return false; }          // no trailer
     if (rem >= 4 && get_u32(data_ + off) == kTrailerMagic) {
       if (rem < kTrailer) { status_ = Status::Truncated; return false; }
       const uint8_t* t = data_ + off;
@@ -844,7 +866,7 @@ class Decoder {
     const uint8_t* h = data_ + off;
     BlockHdr bh;
     if (!parse_block_header(h, ver_, bh)) return fail();
-    if (ver_ >= 3 && bh.seq != w.nblocks) return fail();                  // ブロック番号の連続性
+    if (ver_ >= 3 && bh.seq != w.nblocks) return fail();                  // block numbers must be consecutive
     Blk& b = w.b;
     b.n = bh.n; b.nb = bh.nb; b.la = bh.la; b.lb = bh.lb; b.flags = bh.flags; b.crcA = bh.crcA; b.crcB = bh.crcB;
     if (b.la > Encoder::kCapA || b.lb > Encoder::kCapB) return fail();
@@ -886,7 +908,7 @@ class Decoder {
   bool read_b(const Blk& b) {
     if (ver_ >= 2 && crc32c(0, data_ + b.b, b.lb) != b.crcB) return false;
     if (b.nb == 0) return b.lb == 0;
-    // B の平文長は varint の長さ次第なので、上限まで展開して実長を確かめる
+    // B plaintext length depends on the varint lengths, so decompress up to the limit and check the real length
     size_t got;
     if (b.flags & 2) {
       if (b.lb > sizeof(plain_)) return false;
@@ -929,21 +951,21 @@ class Decoder {
   uint8_t plain_[Encoder::kMaxB]{};
 };
 
-// ================================================================== ストリーム版デコーダ
-// ファイル全体をメモリに置かずに読む。形式は版 1 / 版 2 のまま（変更なし）。
+// ================================================================== stream decoder
+// Reads without holding the whole file in memory. Same format as versions 1 / 2 (unchanged).
 //
 // Reader:
-//   read(user, dst, n) … 最大 n バイト読む。n 未満を返すのはファイル末尾のときだけ。SIZE_MAX で I/O エラー。
-//   seek(user, off)    … 先頭からの絶対位置へ移動（任意）。null なら読み捨てで前に進む（scan と全件復元は動く。
-//                        decode_range と索引からのジャンプには seek が必要）。
-// ブロック索引（BlockIndex）:
-//   呼び出し側が渡す uint64_t 配列に「ブロック番号 → ファイル位置」を貯める。配列が一杯になったら
-//   1 つおきに間引いて間隔を 2 倍にするので、どんなに大きなファイルでも固定メモリで収まる。
-//   間引いた場合は、近い索引点からヘッダだけを辿って（ペイロードは seek で飛ばす）目的のブロックへ行く。
-//   版 2 のブロックは最後の 1 つを除いて必ず 4,096 点なので、サンプル番号 → ブロック番号は割り算で決まる
-//   （辿るときに n == 4096 を検査し、違えば Corrupt）。
-//   索引は scan_anomalies / decode_blocks / build_index のどれでも、ついでに作れる。
-//   トレーラのない Truncated ファイルでも、切れる前までの索引ができる。
+//   read(user, dst, n) ... reads up to n bytes. Returns less than n only at end of file. SIZE_MAX means an I/O error.
+//   seek(user, off)    ... moves to an absolute offset (optional). If null, moves forward by reading (scan and full decode work;
+//                        decode_range and jumping via the index need seek).
+// Block index (BlockIndex):
+//   Stores "block number -> file offset" in a caller-supplied uint64_t array. When the array is full it keeps every
+//   other entry and doubles the spacing, so any file fits in fixed memory.
+//   After thinning, it reaches the target block from the nearest index point by walking headers only (seeking past payloads).
+//   Every version 2 block except the last has exactly 4,096 points, so sample number -> block number is a division
+//   (the walk checks n == 4096 and reports Corrupt otherwise).
+//   scan_anomalies / decode_blocks / build_index all build the index as a side effect.
+//   A Truncated file without a trailer still gets an index up to the cut.
 struct Reader {
   size_t (*read)(void* user, void* dst, size_t n) = nullptr;
   bool (*seek)(void* user, uint64_t off) = nullptr;
@@ -951,19 +973,19 @@ struct Reader {
 };
 
 struct BlockIndex {
-  uint64_t* off = nullptr;   // 呼び出し側の配列（8 B × cap）
-  uint32_t cap = 0;          // 2 以上
-  uint32_t count = 0;        // 埋まっている要素数（要素 e はブロック e << shift の位置）
-  uint32_t shift = 0;        // 間引きの段数（間隔 = 2^shift ブロック）
-  uint64_t nblocks = 0;      // 確認できたブロック数
-  uint64_t total = 0;        // 確認できた点数
-  uint32_t last_n = 0;       // 最後のブロックの点数
-  bool complete = false;     // トレーラ（版 2）またはファイル末尾（版 1）まで正しく辿れた
+  uint64_t* off = nullptr;   // caller's array (8 B x cap)
+  uint32_t cap = 0;          // at least 2
+  uint32_t count = 0;        // number of filled entries (entry e is the offset of block e << shift)
+  uint32_t shift = 0;        // thinning level (spacing = 2^shift blocks)
+  uint64_t nblocks = 0;      // blocks confirmed
+  uint64_t total = 0;        // points confirmed
+  uint32_t last_n = 0;       // points in the last block
+  bool complete = false;     // walked correctly to the trailer (v2) or end of file (v1)
   void reset(uint64_t* buf, uint32_t c) { off = buf; cap = c; count = 0; shift = 0; nblocks = 0; total = 0; last_n = 0; complete = false; }
   void add(uint64_t blk, uint64_t pos) {
     if (blk & ((uint64_t(1) << shift) - 1)) return;
-    if (count == cap) {                          // 一杯: 1 つおきに残して間隔を 2 倍に
-      const uint32_t keep = (cap + 1) / 2;       // 偶数番目（= 新しい間隔の倍数のブロック）を残す
+    if (count == cap) {                          // full: keep every other entry and double the spacing
+      const uint32_t keep = (cap + 1) / 2;       // keep the even entries (= blocks at multiples of the new spacing)
       for (uint32_t i = 0; i < keep; ++i) off[i] = off[2 * i];
       count = keep;
       ++shift;
@@ -973,7 +995,7 @@ struct BlockIndex {
   }
 };
 
-// 破損の理由（ストリーム版）。CLI の corrupt_blocks[].reason にそのまま使う。
+// Corruption reason (stream decoder). Used as-is for corrupt_blocks[].reason in the CLI.
 enum class Fail : uint8_t {
   None, HeaderCrc, HeaderInvalid, Sequence, ShortBlockNotLast, CrcA, CrcB, DecodeA, DecodeB,
   TrailerCrc, TrailerMismatch, ExtraBytes, BlockHeaderShort, FileHeader
@@ -997,9 +1019,9 @@ inline const char* fail_name(Fail f) {
   }
   return "unknown";
 }
-// ペイロードだけが壊れている（ヘッダは CRC を通っているので長さが信頼でき、飛ばして続けられる）
+// Only the payload is damaged (the header passed its CRC, so the lengths can be trusted and the block can be skipped)
 inline bool fail_is_payload(Fail f) { return f == Fail::CrcA || f == Fail::CrcB || f == Fail::DecodeA || f == Fail::DecodeB; }
-// 破損ブロックを飛ばして続けるときに呼ぶ（block: ブロック番号, base: 先頭インデックス, n: 点数）
+// Called when skipping a corrupt block and continuing (block: block number, base: first index, n: point count)
 using CorruptHandler = void (*)(void* user, uint64_t block, uint64_t base, uint32_t n, Fail reason);
 
 class StreamDecoder {
@@ -1010,7 +1032,7 @@ class StreamDecoder {
     dctx_ = ZSTD_initStaticDCtx(zstd_ws, ws_size);
     return dctx_ != nullptr && ws_size >= zstd_workspace_size();
   }
-  // Reader の現在位置がファイル先頭であること。ファイルヘッダを読んで検査する。
+  // The Reader must be at the start of the file. Reads and checks the file header.
   bool open(Reader r) {
     r_ = r; pos_ = 0; status_ = Status::Corrupt; fail_ = Fail::FileHeader; fail_blk_ = 0;
     uint8_t h[kFileHeaderV4];
@@ -1034,29 +1056,29 @@ class StreamDecoder {
   int version() const { return ver_; }
   const FileInfo& info() const { return info_; }
   Status status() const { return status_; }
-  // 最後の破損の理由とブロック番号（トレーラ系の理由ではブロック数＝トレーラの位置）
+  // Reason and block number of the last corruption (for trailer reasons, the block count = trailer position)
   Fail fail_reason() const { return fail_; }
   uint64_t fail_block() const { return fail_blk_; }
-  // 寛容モード: ハンドラを設定すると、walk 系（scan / scan_blocks / decode_blocks / build_index）は
-  // ペイロードだけが壊れた版 2/3 のブロックを飛ばして続ける（seek が必要）。飛ばした場合、最終の
-  // status() は Corrupt、終端そのものの状態（Ok / Truncated）は end_status() で分かる。
+  // Tolerant mode: with a handler set, the walk functions (scan / scan_blocks / decode_blocks / build_index)
+  // skip v2/v3 blocks whose payload alone is damaged and continue (needs seek). If anything was skipped, the final
+  // status() is Corrupt; end_status() tells the state of the end itself (Ok / Truncated).
   void set_corrupt_handler(CorruptHandler h, void* user) { on_corrupt_ = h; on_corrupt_user_ = user; }
-  // scan / scan_blocks でも A を読んで crcA だけ検査する（展開はしない。版 2/3、既定は off＝A を飛ばす）
+  // scan / scan_blocks also read A and check only crcA (no decompression; v2/v3; off by default = skip A)
   void set_verify_a(bool on) { verify_a_ = on; }
   Status end_status() const { return end_status_; }
   uint64_t skipped_blocks() const { return skipped_; }
-  // 正しいトレーラを読めたか、とその総点数
+  // whether a valid trailer was read, and its total point count
   bool trailer_ok() const { return trailer_ok_; }
   uint64_t trailer_total() const { return trailer_total_; }
 
-  // 異常一覧。ヘッダと B だけを読み、A は seek（なければ読み捨て）で飛ばす。
-  // f(全体インデックス, 生の 4 バイト値)。idx を渡すとブロック索引も作る。
+  // Anomaly list. Reads only headers and B; A is skipped by seek (or read and discarded).
+  // f(global index, raw 4-byte value). Passing idx also builds the block index.
   template <class F>
   bool scan_anomalies(F&& f, BlockIndex* idx = nullptr) {
     return scan(f, [](uint64_t, const BlockHdr&) {}, idx);
   }
-  // 異常一覧とブロックヘッダ（版 3 なら本線の統計・ステップ情報入り）を 1 パスで。A は展開しない。
-  //   on_anomaly(全体インデックス, 生値)、on_block(ブロック先頭インデックス, BlockHdr)
+  // Anomaly list and block headers (with mainline statistics and step info for v3) in one pass. A is not decompressed.
+  //   on_anomaly(global index, raw value), on_block(first index of the block, BlockHdr)
   template <class F, class G>
   bool scan(F&& on_anomaly, G&& on_block, BlockIndex* idx = nullptr) {
     return walk(idx, /*want_a=*/false, /*want_b=*/true, [&](uint64_t base) {
@@ -1064,8 +1086,8 @@ class StreamDecoder {
       on_block(base, b_);
     });
   }
-  // 全件復元（ブロック単位）。f(先頭インデックス, 値の配列, 点数≦4096) をブロックごとに呼ぶ。
-  // 渡す値はそのブロックの CRC を通ったもの。ファイル全体の整合（トレーラ）は最後に status() で分かる。
+  // Full decode, block by block. Calls f(first index, values, count <= 4096) per block.
+  // The values passed have passed that block's CRC. Whole-file integrity (trailer) is known at the end from status().
   template <class F>
   bool decode_blocks(F&& f, BlockIndex* idx = nullptr) {
     return walk(idx, true, true, [&](uint64_t base) {
@@ -1073,26 +1095,26 @@ class StreamDecoder {
       f(base, blk_, b_.n);
     });
   }
-  // ヘッダだけを辿って索引を作る（A も B も読まない。ヘッダの CRC だけ検査）。
+  // Builds the index by walking headers only (reads neither A nor B; checks only header CRCs).
   bool build_index(BlockIndex& idx) {
     return walk(&idx, false, false, [](uint64_t) {});
   }
-  // ヘッダだけを辿ってブロックヘッダ（版 3 は統計入り）を返す。A も B も読まない。
+  // Returns block headers (with statistics for v3) by walking headers only. Reads neither A nor B.
   template <class G>
   bool scan_blocks(G&& on_block, BlockIndex* idx = nullptr) {
     return walk(idx, false, false, [&](uint64_t base) { on_block(base, b_); });
   }
 
-  // [start, start+count) を復元して out に書き、書いた点数を返す（範囲がデータ末尾を越える分は書かない）。
-  // 対象ブロックの crcH / crcA / crcB を検査し、破損なら SIZE_MAX（status() == Corrupt）。
-  // 範囲がデータ末尾に達した場合は、続きがトレーラなら Ok、切れていれば Truncated。
-  // idx は省略可（なければ先頭からヘッダを辿る）。seek が必要。
+  // Decodes [start, start+count) into out and returns the points written (nothing past the end of the data).
+  // Checks crcH / crcA / crcB of the blocks involved; SIZE_MAX on corruption (status() == Corrupt).
+  // If the range reaches the end of the data: Ok if a trailer follows, Truncated if it is cut off.
+  // idx is optional (without it, headers are walked from the start). Needs seek.
   size_t decode_range(uint64_t start, size_t count, uint32_t* out, const BlockIndex* idx = nullptr, uint8_t* is_b = nullptr) {
     if (!r_.seek) { status_ = Status::IoError; return SIZE_MAX; }
     status_ = Status::Ok; fail_ = Fail::None;
     if (count == 0) return 0;
     const uint64_t first = start / kBlock;
-    // 出発点: 索引があれば first 以下で最も近い索引点、なければ先頭のブロック
+    // starting point: the nearest index point <= first if there is an index, otherwise the first block
     uint64_t blk = 0, at = info_.header_len;
     if (idx && idx->count) {
       uint64_t e = std::min<uint64_t>(first >> idx->shift, idx->count - 1);
@@ -1103,12 +1125,12 @@ class StreamDecoder {
     size_t done = 0;
     for (;;) {
       cur_blk_ = blk;
-      int h = read_header();                    // 1: ブロック, 0: 終端（status_ 設定済み）, -1: 破損/IO
+      int h = read_header();                    // 1: block, 0: end (status_ set), -1: corrupt/IO
       if (h < 0) return SIZE_MAX;
       if (h == 0) return done;
-      if (ver_ >= 3 && b_.seq != blk) { fail(Fail::Sequence); return SIZE_MAX; }   // 索引と実際のブロックがずれていないか
+      if (ver_ >= 3 && b_.seq != blk) { fail(Fail::Sequence); return SIZE_MAX; }   // check that the index and the actual block agree
       const uint64_t base = blk * kBlock;
-      if (base + b_.n <= start) {               // まだ手前: ペイロードを飛ばす
+      if (base + b_.n <= start) {               // not there yet: skip the payload
         if (!skip(static_cast<uint64_t>(b_.la) + b_.lb)) return trunc_or_io(done);
       } else {
         int a = read_a(), bb = (a > 0) ? read_b() : a;
@@ -1126,7 +1148,7 @@ class StreamDecoder {
         done = static_cast<size_t>(hi - start);
         if (hi == start + count) return done;
       }
-      if (b_.n != kBlock) {                     // 最後のブロックの後ろは終端のはず
+      if (b_.n != kBlock) {                     // after the last block must come the end
         cur_blk_ = blk + 1;
         int t = read_header();
         if (t != 0) { if (t > 0) fail(Fail::ShortBlockNotLast); return t < 0 || t > 0 ? SIZE_MAX : done; }
@@ -1138,8 +1160,8 @@ class StreamDecoder {
 
  private:
 
-  // ---- 入出力
-  size_t rd(void* dst, size_t n) {              // n 未満はファイル末尾
+  // ---- I/O
+  size_t rd(void* dst, size_t n) {              // less than n means end of file
     uint8_t* p = static_cast<uint8_t*>(dst);
     size_t got = 0;
     while (got < n) {
@@ -1156,7 +1178,7 @@ class StreamDecoder {
     pos_ = off;
     return true;
   }
-  // 前に進む。seek があれば seek（末尾を越えても成功するので、切れは次の読み込みで分かる）。
+  // Moves forward. Uses seek if available (seek succeeds even past the end, so a cut shows up at the next read).
   bool skip(uint64_t n) {
     if (n == 0) return true;
     if (r_.seek) return seek_to(pos_ + n);
@@ -1172,7 +1194,7 @@ class StreamDecoder {
   bool fail(Fail r) { status_ = Status::Corrupt; fail_ = r; fail_blk_ = cur_blk_; return false; }
   size_t trunc_or_io(size_t done) { return status_ == Status::IoError || status_ == Status::Corrupt ? SIZE_MAX : (status_ = Status::Truncated, done); }
 
-  // ヘッダを読む。1: ブロック（b_ に格納）、0: 終端（status_ に Ok/Truncated/Corrupt）、-1: 破損 or IO
+  // Reads a header. 1: block (in b_), 0: end (status_ = Ok/Truncated/Corrupt), -1: corrupt or IO
   int read_header() {
     uint8_t h[kBlockHeaderV3];
     const size_t hl = block_header_len(ver_);
@@ -1186,7 +1208,7 @@ class StreamDecoder {
       if (g >= 4 && get_u32(h) == kTrailerMagic) {
         trailer_seen_ = true;
         if (g < kTrailer) { status_ = Status::Truncated; return 0; }
-        if (g > kTrailer) { fail(Fail::ExtraBytes); return -1; }   // トレーラの後ろに余分なバイト
+        if (g > kTrailer) { fail(Fail::ExtraBytes); return -1; }   // extra bytes after the trailer
         std::memcpy(trailer_, h, kTrailer);
         if (get_u32(h + 20) != crc32c(0, h, 20)) { fail(Fail::TrailerCrc); return -1; }
         status_ = Status::Ok;
@@ -1199,14 +1221,14 @@ class StreamDecoder {
     last_crch_ = b_.crcH;
     return 1;
   }
-  // ペイロードを comp_ に読む。1: 成功、0: 切れ（status_=Truncated）、-1: IO
+  // Reads the payload into comp_. 1: ok, 0: cut (status_=Truncated), -1: IO
   int read_payload(uint32_t len) {
     size_t g = rd(comp_, len);
     if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
     if (g < len) { status_ = Status::Truncated; return 0; }
     return 1;
   }
-  int read_a() {   // 1 / 0（切れ）/ -1（破損・IO）
+  int read_a() {   // 1 / 0 (cut) / -1 (corrupt, IO)
     int r = read_payload(b_.la);
     if (r <= 0) return r;
     if (ver_ >= 2 && crc32c(0, comp_, b_.la) != b_.crcA) { fail(Fail::CrcA); return -1; }
@@ -1267,7 +1289,7 @@ class StreamDecoder {
     }
   }
 
-  // 先頭から全ブロックを辿る共通処理。on_block(base) は各ブロックの読み込み後に呼ぶ。
+  // Common walk over all blocks from the start. on_block(base) is called after each block is read.
   template <class G>
   bool walk(BlockIndex* idx, bool want_a, bool want_b, G&& on_block) {
     if (!seek_or_rewind()) return false;
@@ -1275,11 +1297,11 @@ class StreamDecoder {
     uint64_t nblocks = 0, total = 0;
     uint32_t chain = 0, prev_n = kBlock;
     uint64_t last_here = 0;
-    bool last_skipped = false;   // 直前のブロックのペイロード末尾を seek で飛ばした（実在を未確認）
+    bool last_skipped = false;   // the previous block's payload end was skipped by seek (not yet confirmed to exist)
     bool had_corrupt = false;
     trailer_seen_ = false; trailer_ok_ = false; trailer_total_ = 0;
     fail_ = Fail::None; skipped_ = 0; end_status_ = Status::Ok;
-    // ペイロードの破損を飛ばして続けられるか（寛容モード・版 2/3・seek あり・ヘッダは CRC 済み）
+    // whether payload corruption can be skipped (tolerant mode, v2/v3, seek available, header CRC passed)
     auto tolerate = [&](uint64_t here, uint64_t nb, uint64_t tot) -> bool {
       if (!on_corrupt_ || ver_ < 2 || !r_.seek || !fail_is_payload(fail_)) return false;
       on_corrupt_(on_corrupt_user_, nb, tot, b_.n, fail_);
@@ -1295,8 +1317,8 @@ class StreamDecoder {
       int h = read_header();
       if (h < 0) return false;
       if (h == 0) {
-        // seek は末尾を越えても成功するので、トレーラなしで終わったときは直前ブロックの最終バイトが
-        // 本当にあるかを 1 バイト読んで確かめる。無ければそのブロックは切れていたので数えない。
+        // seek succeeds even past the end, so when the file ends without a trailer, read 1 byte to confirm the previous
+        // block's last byte really exists. If not, that block was cut off and is not counted.
         if (status_ == Status::Truncated && last_skipped && nblocks > 0 && pos_ > last_here) {
           uint8_t one;
           if (!seek_to(pos_ - 1)) return false;
@@ -1313,8 +1335,8 @@ class StreamDecoder {
         }
         break;
       }
-      if (prev_n != kBlock) return fail(Fail::ShortBlockNotLast);    // 4,096 点未満のブロックの後ろに続きがある
-      if (ver_ >= 3 && b_.seq != nblocks) return fail(Fail::Sequence);   // ブロック番号の連続性
+      if (prev_n != kBlock) return fail(Fail::ShortBlockNotLast);    // a block with fewer than 4,096 points is followed by more data
+      if (ver_ >= 3 && b_.seq != nblocks) return fail(Fail::Sequence);   // block numbers must be consecutive
       if (idx) idx->add(nblocks, here);
       if (ver_ >= 2) chain = crc32c(chain, &last_crch_, 4);
       bool skipped_tail = false, bad = false;
@@ -1344,7 +1366,7 @@ class StreamDecoder {
       total += b_.n;
       if (idx) { idx->nblocks = nblocks; idx->total = total; idx->last_n = b_.n; }
     }
-    // 終端の検査（版 2: トレーラの中身を照合）
+    // end check (v2: compare the trailer contents)
     if (ver_ >= 2 && status_ == Status::Ok) {
       uint64_t tot; std::memcpy(&tot, trailer_ + 8, 8);
       if (get_u32(trailer_ + 4) != nblocks || tot != total || get_u32(trailer_ + 16) != chain) return fail(Fail::TrailerMismatch);
@@ -1354,10 +1376,10 @@ class StreamDecoder {
     if (idx) idx->complete = status_ == Status::Ok && !had_corrupt;
     const bool ended = status_ == Status::Ok || status_ == Status::Truncated;
     if (had_corrupt && ended) status_ = Status::Corrupt;
-    return ended;   // 寛容モードで飛ばした場合も、終端まで辿れたら true（status() は Corrupt）
+    return ended;   // true if the walk reached the end, even when tolerant mode skipped blocks (status() is Corrupt)
   }
   bool seek_or_rewind() {
-    if (pos_ == info_.header_len) return true;     // open 直後
+    if (pos_ == info_.header_len) return true;     // right after open
     return seek_to(info_.header_len);
   }
 

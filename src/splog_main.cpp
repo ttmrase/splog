@@ -1,3 +1,14 @@
+// splog_main.cpp - the single tool splog (every command in one executable)
+//   splog encode  <in|-> <out|-> [...]   time series (CSV/TSV/raw) -> splog file (same as splog_enc)
+//   splog summary <file> [...]           summary (JSON)
+//   splog compare <a> <b> [...]          compare two files (JSON)
+//   splog zoom    <file> [...]           values in a range (JSON / CSV)
+//   splog decode  <file> [...]           write the values out (CSV / raw)
+//   splog info    <file>                 show the file header only (JSON)
+//   splog version
+// Links splog_enc.cpp and splog_cli.cpp built with SPLOG_EMBED.
+//
+// (日本語)
 // splog_main.cpp — 単体ツール splog（1 つの実行ファイルにすべてのコマンド）
 //   splog encode  <in|-> <out|-> [...]   時系列（CSV/TSV/raw）を splog ファイルにする（splog_enc と同じ）
 //   splog summary <file> [...]           要約（JSON）
@@ -37,15 +48,20 @@ static void help() {
       "  splog info    <file>\n"
       "  splog version\n"
       "\n"
-      "Run 'splog encode' with no arguments for all encode options.\n"
-      "Output of summary/compare/zoom is JSON (schema_version 1); see docs/CLI.md.\n",
-      SPLOG_VERSION);
+      "%s",
+      SPLOG_VERSION,
+      TR("Run 'splog encode' with no arguments for all encode options.\n"
+         "Output of summary/compare/zoom is JSON (schema_version 1); see docs/CLI.md.\n"
+         "Messages are in English; set SPLOG_LANG=ja for Japanese.\n",
+         "encode のすべてのオプションは 'splog encode' を引数なしで実行すると表示されます。\n"
+         "summary / compare / zoom の出力は JSON（schema_version 1）です。docs/CLI.md を見てください。\n"
+         "メッセージは日本語です。英語にするには SPLOG_LANG=en を設定してください。\n"));
 }
 
-// ファイルヘッダだけを読む（ブロックは読まない）。大きなファイルでも一瞬
+// reads only the file header (no blocks), so it is instant even for large files
 static int info(const std::string& path) {
   FILE* f = splog_platform::u8fopen(path, "rb");
-  if (!f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 2; }
+  if (!f) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), path.c_str()); return 2; }
   uint8_t h[splog::kFileHeaderV4] = {};
   size_t got = std::fread(h, 1, sizeof h, f);
   std::fseek(f, 0, SEEK_END);
@@ -95,10 +111,11 @@ static int info(const std::string& path) {
 
 int main(int argc0, char** argv0) {
   splog_platform::Args ua;
-  splog_platform::utf8_args(argc0, argv0, ua);   // Windows でも引数を UTF-8 で（日本語のパス）
+  splog_platform::utf8_args(argc0, argv0, ua);   // Windows: arguments as UTF-8 (non-ASCII paths)
   const int argc = ua.argc;
   char** argv = ua.argv;
   splog_platform::set_binary_stdout();
+  splog_platform::set_console_utf8();
   if (argc < 2) { help(); return 2; }
   const std::string cmd = argv[1];
   if (cmd == "encode") return splog_enc_main(argc - 1, argv + 1);
@@ -106,7 +123,7 @@ int main(int argc0, char** argv0) {
   if (cmd == "info" && argc == 3) return info(argv[2]);
   if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (format v%d, zstd %s)\n", SPLOG_VERSION, splog::kVersion, ZSTD_versionString()); return 0; }
   if (cmd == "help" || cmd == "--help" || cmd == "-h") { help(); return 0; }
-  std::fprintf(stderr, "unknown command: %s\n\n", cmd.c_str());
+  std::fprintf(stderr, TR("unknown command: %s\n\n", "知らないコマンドです: %s\n\n"), cmd.c_str());
   help();
   return 2;
 }

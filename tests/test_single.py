@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""単体ツール splog のテスト（コマンドの振り分け、info、日本語のパス、出力の改行）。
-使い方: python3 test_single.py <splog> <作業ディレクトリ>   必要: Python 3.8+、numpy"""
+"""Tests for the single tool splog (command dispatch, info, non-ASCII paths, line endings).
+Usage: python3 test_single.py <splog> <work dir>   Needs: Python 3.8+, numpy"""
 import json, os, subprocess, sys
 import numpy as np
+
+os.environ["SPLOG_LANG"] = "en"   # deterministic message language
 
 SPLOG, WORK = sys.argv[1:3]
 os.makedirs(WORK, exist_ok=True)
@@ -22,7 +24,7 @@ def run(*args, rc=0, inp=None):
 
 def w(n): return os.path.join(WORK, n)
 
-# 日本語と空白を含むパス（Windows では UTF-16 で開けるかの確認になる）
+# path with Japanese characters and spaces (on Windows this checks opening via UTF-16)
 d = w("計測 データ")
 os.makedirs(d, exist_ok=True)
 csv = os.path.join(d, "温度ログ 1.csv")
@@ -55,7 +57,7 @@ run("decode", spl, "--out", back)
 lines = open(back, encoding="utf-8").read().split("\n")
 check(lines[12346].split(",")[2] == "95.50" and len(lines) == 20002, "decode --out to a non-ASCII path")
 
-print("[2] 単体ツールと従来の 2 本で同じ出力")
+print("[2] the single tool and the two legacy tools give the same output")
 legacy_dir = os.path.dirname(os.path.abspath(SPLOG))
 ext = ".exe" if os.name == "nt" else ""
 cli = os.path.join(legacy_dir, "splog-cli" + ext)
@@ -64,9 +66,9 @@ if os.path.exists(cli):
     b = subprocess.run([cli, "summary", spl], capture_output=True).stdout
     check(a == b, "summary identical to splog-cli")
 else:
-    print("  splog-cli が無いので省略")
+    print("  skipped: no splog-cli")
 
-print("[3] 標準入力・誤り")
+print("[3] stdin, errors")
 x = np.round(rng.normal(0, 100, 5000)).astype("<i2")
 p = run("encode", "-", "-", "--type", "i16", "--quiet", inp=x.tobytes())
 open(w("stdin.splg"), "wb").write(p.stdout)
@@ -78,6 +80,10 @@ check(json.loads(run("info", w("junk.splg"), rc=1).stdout)["valid_header"] is Fa
 v = run("version").stdout.decode()
 check(v.startswith("splog ") and "format v4" in v, f"version {v}")
 check(b"usage" in run("help").stdout, "help")
+h = subprocess.run([SPLOG, "help"], capture_output=True, env=dict(os.environ, SPLOG_LANG="ja")).stdout.decode("utf-8")
+check("SPLOG_LANG=en" in h and "メッセージは日本語" in h, "help in Japanese")
+e = subprocess.run([SPLOG, "frobnicate"], capture_output=True, env=dict(os.environ, SPLOG_LANG="ja")).stderr.decode("utf-8")
+check("知らないコマンドです: frobnicate" in e, f"unknown command in Japanese {e[:100]}")
 
-print(f"結果: {checks} 項目中 {checks - fails} 合格" + ("、すべて合格" if not fails else f"、{fails} 件失敗"))
+print(f"result: {checks - fails} of {checks} passed" + (", all passed" if not fails else f", {fails} FAILED"))
 sys.exit(1 if fails else 0)

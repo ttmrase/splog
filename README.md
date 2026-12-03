@@ -90,6 +90,11 @@ Every position in the output is a 0-based index. Ranges are half-open
 `duration_s` fields. See [docs/CLI.md](docs/CLI.md) for the JSON fields and
 [docs/FORMAT.md](docs/FORMAT.md) for the file format.
 
+Messages (errors and the encode report) are in English by default. Set
+`SPLOG_LANG=ja` for Japanese. Without `SPLOG_LANG`, splog follows the locale
+(`LC_ALL` / `LC_MESSAGES` / `LANG` starting with `ja`, or a Japanese Windows display
+language). `SPLOG_LANG=en` forces English. JSON output is the same in every language.
+
 ## Robustness
 
 - Every block carries CRC32C checksums. A trailer records the block count and total

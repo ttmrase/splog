@@ -1,3 +1,9 @@
+// test.cpp - correctness and safety tests (also run under ASan/UBSan)
+//  1. the 8 synthetic data sets from the PoC: bit-exact decode, B index = detector decisions, match with the Python version
+//  2. edge lengths and special values (NaN/+-0/+-Inf/subnormals/INT_MIN/INT_MAX/random bits) x type x mode x level x split push
+//  3. decoding damaged data (bit flips, truncation) never crashes
+//
+// (日本語)
 // test.cpp — 正しさ・安全性テスト（ASan/UBSan でも回す）
 //  1. PoC と同じ模擬データ 8 種: ビット完全復元、B 索引＝分離器の判定、Python 版判定との一致
 //  2. 端の長さ・特殊値（NaN/±0/±Inf/非正規化数/INT_MIN/INT_MAX/乱数ビット）× 型 × モード × レベル × 分割 push
@@ -23,7 +29,7 @@ static bool vec_write(void* u, const void* p, size_t n) {
 }
 
 struct Ctx {
-  std::vector<uint64_t> zc, zd;   // 8 バイト境界
+  std::vector<uint64_t> zc, zd;   // 8-byte aligned
   Encoder* enc = new Encoder;
   Decoder* dec = new Decoder;
   Ctx() {
@@ -55,7 +61,7 @@ static std::vector<uint8_t> encode(Ctx& c, const std::vector<uint32_t>& raw, con
   return out;
 }
 
-// 往復＋B 索引の検証。is_b（分離器の判定）を返す
+// round trip + B index check. Returns is_b (the detector decisions)
 static std::vector<uint8_t> roundtrip(Ctx& c, const std::vector<uint32_t>& raw, const EncConfig& cfg, const std::string& tag,
                                       std::mt19937_64* chunk_rng = nullptr, size_t* bytes = nullptr) {
   auto blob = encode(c, raw, cfg, chunk_rng);
@@ -69,7 +75,7 @@ static std::vector<uint8_t> roundtrip(Ctx& c, const std::vector<uint32_t>& raw, 
   size_t mism = 0;
   for (size_t i = 0; i < raw.size() && i < n; ++i) mism += back[i] != raw[i];
   CHECK(mism == 0, "%s mismatch=%zu", tag.c_str(), mism);
-  // 分離器を単独で回した判定と、ファイルの B 索引が一致するか
+  // whether the detector run on its own agrees with the B index in the file
   std::vector<uint8_t> isb(raw.size(), 2);
   if (cfg.separate) {
     Separator<RecSink> sep; RecSink rs{&isb};
@@ -107,10 +113,10 @@ int main(int argc, char** argv) {
   Ctx c;
   std::mt19937_64 rng(12345);
 
-  // ---- 1. 模擬データ
+  // ---- 1. synthetic data
   const char* names[] = {"sensor_i32_1pct", "sensor_i32_5pct", "sensor_f32_1pct", "sensor_f32_5pct",
                          "xrd_i32", "ftir_f32", "rail_i32_1pct", "rail_i32_5pct"};
-  std::printf("[1] 模擬データ（ビット完全一致 / B 索引 / Python 判定との一致）\n");
+  std::printf("[1] synthetic data (bit-exact / B index / match with the Python decisions)\n");
   for (const char* nm : names) {
     std::string base = dir + "/" + nm;
     bool f32 = std::string(nm).find("f32") != std::string::npos;
@@ -130,13 +136,13 @@ int main(int argc, char** argv) {
       size_t diff = 0, nb = 0;
       for (size_t i = 0; i < raw.size(); ++i) { diff += isb[i] != py[i]; nb += isb[i]; }
       CHECK(diff == 0, "%s python mismatch %zu", nm, diff);
-      std::printf("  %-16s %s  B=%5zu  Python判定との差=%zu  サイズ=%zu  mismatch=0%s\n", nm, mode ? "adapt k=6 " : "fixed k=8 ",
-                  nb, diff, sz, g_fail ? " (失敗あり)" : "");
+      std::printf("  %-16s %s  B=%5zu  diff_vs_python=%zu  size=%zu  mismatch=0%s\n", nm, mode ? "adapt k=6 " : "fixed k=8 ",
+                  nb, diff, sz, g_fail ? " (FAILURES)" : "");
     }
   }
 
-  // ---- 2. 端の長さ・特殊値
-  std::printf("[2] 端の長さ・特殊値\n");
+  // ---- 2. edge lengths and special values
+  std::printf("[2] edge lengths and special values\n");
   const size_t lens[] = {0, 1, 2, 3, 5, 6, 7, 8, 63, 64, 65, 66, 4095, 4096, 4097, 8191, 8192, 8195, 20001};
   const uint32_t fspecial[] = {0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u, 0x7F800001u,
                                0x00000001u, 0x807FFFFFu, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x3F800000u, 0xBF800000u};
@@ -148,24 +154,24 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> raw(n);
         for (size_t i = 0; i < n; ++i) {
           switch (pat) {
-            case 0: raw[i] = static_cast<uint32_t>(rng()); break;                         // 乱数ビット（NaN 含む）
-            case 1: raw[i] = t ? 0x42480000u : 50000u; break;                              // 定数
-            case 2: raw[i] = t ? fspecial[rng() % 13] : ispecial[rng() % 5]; break;         // 特殊値の混在
-            case 3: raw[i] = (i & 1) ? (t ? 0xFF7FFFFFu : 0x80000000u) : (t ? 0x7F7FFFFFu : 0x7FFFFFFFu); break;  // 両極の交互
-            case 4: {                                                                       // 滑らか＋スパイク＋ステップ
+            case 0: raw[i] = static_cast<uint32_t>(rng()); break;                         // random bits (NaN included)
+            case 1: raw[i] = t ? 0x42480000u : 50000u; break;                              // constant
+            case 2: raw[i] = t ? fspecial[rng() % 13] : ispecial[rng() % 5]; break;         // mixed special values
+            case 3: raw[i] = (i & 1) ? (t ? 0xFF7FFFFFu : 0x80000000u) : (t ? 0x7F7FFFFFu : 0x7FFFFFFFu); break;  // alternating extremes
+            case 4: {                                                                       // smooth + spikes + steps
               double v = 100 + 10 * std::sin(i * 0.01) + (i > n / 2 ? 30 : 0) + (rng() % 1000) * 0.001;
               if (rng() % 50 == 0) v += (rng() % 2 ? 1 : -1) * 500.0;
               if (t) { float f = static_cast<float>(v); std::memcpy(&raw[i], &f, 4); }
-              else raw[i] = static_cast<uint32_t>(static_cast<int32_t>(v * 1000) - 200000);  // 負の値も通る
+              else raw[i] = static_cast<uint32_t>(static_cast<int32_t>(v * 1000) - 200000);  // negative values too
               break;
             }
-            case 5: {                                                                       // 0 付近で符号をまたぐ
+            case 5: {                                                                       // crossing zero
               double v = 3 * std::sin(i * 0.003) + ((rng() % 100) == 0 ? 50 : 0);
               if (t) { float f = static_cast<float>(v); std::memcpy(&raw[i], &f, 4); }
               else raw[i] = static_cast<uint32_t>(static_cast<int32_t>(v * 100));
               break;
             }
-            case 6: raw[i] = (rng() % 3 == 0) ? static_cast<uint32_t>(rng()) : (t ? 0x3F800000u : 7u); break;  // 異常だらけ
+            case 6: raw[i] = (rng() % 3 == 0) ? static_cast<uint32_t>(rng()) : (t ? 0x3F800000u : 7u); break;  // full of anomalies
           }
         }
         for (int v = 0; v < 4; ++v) {
@@ -175,8 +181,8 @@ int main(int argc, char** argv) {
           cfg.separate = v != 3;
           cfg.sep.k = (v & 1) ? 6 : 8;
           if (v == 2) cfg.sep.sigma0 = 5.0;
-          cfg.checksum = ((n + pat + v) % 4) != 0;   // 版 1（チェックサムなし）も 1/4 で混ぜて互換性を確認
-          cfg.version = 1 + ((n + pat + v) % 4);          // 版 2・3・4 も 1/4 ずつ混ぜる
+          cfg.checksum = ((n + pat + v) % 4) != 0;   // mix in version 1 (no checksums) 1/4 of the time to check compatibility
+          cfg.version = 1 + ((n + pat + v) % 4);          // mix in versions 2, 3 and 4 1/4 each as well
           cfg.level = (v == 1) ? 19 : (v == 2 ? 1 : 3);
           roundtrip(c, raw, cfg, "len" + std::to_string(n) + "/pat" + std::to_string(pat) + "/t" + std::to_string(t) + "/v" + std::to_string(v),
                     (v & 1) ? &rng : nullptr);
@@ -185,10 +191,10 @@ int main(int argc, char** argv) {
       }
     }
   }
-  std::printf("  %d ケース\n", cases);
+  std::printf("  %d cases\n", cases);
 
-  // ---- 3. 破損の検出
-  std::printf("[3] 破損の検出（版 1 = チェックサムなし / 版 2 = CRC32C、%s）\n", crc32c_impl());
+  // ---- 3. corruption detection
+  std::printf("[3] corruption detection (version 1 = no checksums / version 2 = CRC32C, %s)\n", crc32c_impl());
   {
     const char* v = "123456789";
     CHECK(crc32c(0, v, 9) == 0xE3069283u, "crc32c known vector");
@@ -203,14 +209,14 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> raw(bytes.size() / 4);
     std::memcpy(raw.data(), bytes.data(), raw.size() * 4);
     std::vector<uint32_t> back(raw.size() + 10);
-    const char* kinds[] = {"1〜4 ビット反転", "1 バイト書き換え", "16 バイト連続の書き換え", "途中の任意バイトで切断",
-                           "ブロック境界で切断", "途中のブロックを 1 つ削除", "同じ大きさのブロック 2 つを入れ替え", "A だけ 1 ビット反転"};
+    const char* kinds[] = {"flip 1-4 bits", "overwrite 1 byte", "overwrite 16 bytes", "cut at a random byte",
+                           "cut at a block boundary", "delete a middle block", "swap 2 same-size blocks", "flip 1 bit in A only"};
     const int K = 8, trials = 2000;
     for (int ver = 1; ver <= 4; ++ver) {
       EncConfig cfg; cfg.checksum = ver >= 2; cfg.version = ver;
       auto blob = encode(c, raw, cfg);
-      // ブロックの位置を拾う
-      std::vector<size_t> bo, ao, al;   // ブロック先頭、A の先頭、A の長さ
+      // find the block positions
+      std::vector<size_t> bo, ao, al;   // block start, A start, A length
       {
         size_t off = ver == 4 ? kFileHeaderV4 : ver == 3 ? kFileHeaderV3 : kFileHeader, hl = block_header_len(ver);
         while (off < blob.size() && get_u32(&blob[off]) != kTrailerMagic) {
@@ -218,10 +224,10 @@ int main(int argc, char** argv) {
           bo.push_back(off); ao.push_back(off + hl); al.push_back(la);
           off += hl + la + lb;
         }
-        bo.push_back(off);   // 版 2 はトレーラの位置、版 1 はファイル末尾
+        bo.push_back(off);   // trailer position for v2, end of file for v1
       }
       const size_t nblk = bo.size() - 1;
-      std::printf("  版 %d（%zu B、%zu ブロック）\n", ver, blob.size(), nblk);
+      std::printf("  version %d (%zu B, %zu blocks)\n", ver, blob.size(), nblk);
       for (int k = 0; k < K; ++k) {
         int det_dec = 0, det_scan = 0, silent = 0, trunc_ok = 0, ntr = 0, rel = 0, det_scan_rel = 0;
         for (int tr = 0; tr < trials; ++tr) {
@@ -231,9 +237,9 @@ int main(int argc, char** argv) {
             case 1: { size_t i = rng() % bad.size(); uint8_t old = bad[i]; do bad[i] = static_cast<uint8_t>(rng()); while (bad[i] == old); break; }
             case 2: { size_t i = rng() % (bad.size() - 16); for (int t = 0; t < 16; ++t) bad[i + t] = static_cast<uint8_t>(rng()); break; }
             case 3: bad.resize(rng() % bad.size()); break;
-            case 4: bad.resize(bo[rng() % nblk + 1]); break;   // 1 ブロック以上残し、末尾側を落とす
+            case 4: bad.resize(bo[rng() % nblk + 1]); break;   // keep at least 1 block, drop the tail
             case 5: { size_t j = 1 + rng() % (nblk - 2); bad.erase(bad.begin() + bo[j], bad.begin() + bo[j + 1]); break; }
-            case 6: { size_t i = rng() % (nblk - 1), j; do j = rng() % (nblk - 1); while (j == i);   // 最終ブロック以外は同じ大きさ（4096 点）
+            case 6: { size_t i = rng() % (nblk - 1), j; do j = rng() % (nblk - 1); while (j == i);   // every block except the last has the same size (4096 points)
                       if (i > j) std::swap(i, j);
                       std::vector<uint8_t> bi(blob.begin() + bo[i], blob.begin() + bo[i + 1]), bj(blob.begin() + bo[j], blob.begin() + bo[j + 1]);
                       std::vector<uint8_t> nb(blob.begin(), blob.begin() + bo[i]);
@@ -250,8 +256,8 @@ int main(int argc, char** argv) {
           Status st = opened ? c.dec->status() : Status::Corrupt;
           bool okdata = n == raw.size() && std::memcmp(back.data(), raw.data(), raw.size() * 4) == 0;
           if (st != Status::Ok) ++det_dec;
-          else if (!okdata) ++silent;   // 「正常」と言って違う値を返した
-          if (st == Status::Truncated) {   // 切れる前のブロックは正しいはず
+          else if (!okdata) ++silent;   // claimed "ok" but returned wrong values
+          if (st == Status::Truncated) {   // blocks before the cut must be correct
             ++ntr;
             bool pre = n != SIZE_MAX && n <= raw.size() && std::memcmp(back.data(), raw.data(), n * 4) == 0;
             trunc_ok += pre;
@@ -261,7 +267,7 @@ int main(int argc, char** argv) {
           bool sok = sopened && c.dec->scan_anomalies([](uint64_t, uint32_t) {});
           bool sdet = !sok || c.dec->status() != Status::Ok;
           if (sdet) ++det_scan;
-          // B だけ読む経路が読むバイト（A 以外）に破損が及んだか
+          // whether the damage reached the bytes the B-only path reads (everything but A)
           bool relevant = true;
           if (bad.size() == blob.size()) {
             relevant = false;
@@ -274,15 +280,15 @@ int main(int argc, char** argv) {
           }
           if (relevant) { ++rel; det_scan_rel += sdet; }
         }
-        std::printf("    %-34s 全件復元で検出 %4d/%d（%.1f%%） 誤った値を正常として返す %4d   B だけ読む経路: A 以外に及んだ %4d 件中 %4d 件を検出",
+        std::printf("    %-34s full decode detected %4d/%d (%.1f%%)  wrong values reported as ok %4d   B-only path: of %4d that hit non-A bytes, detected %4d",
                     kinds[k], det_dec, trials, 100.0 * det_dec / trials, silent, rel, det_scan_rel);
-        if (ntr) std::printf("   切断と判定 %d（切断前の部分は %d 件すべて正しい）", ntr, trunc_ok);
+        if (ntr) std::printf("   judged truncated %d (the part before the cut is correct in all %d)", ntr, trunc_ok);
         std::printf("\n");
         if (ver >= 2) { CHECK(silent == 0, "v2 silent corruption kind %d: %d", k, silent); CHECK(det_scan_rel == rel, "v2 scan miss kind %d", k); }
       }
     }
   }
 
-  std::printf(g_fail ? "結果: 失敗 %d 件\n" : "結果: すべて合格\n", g_fail);
+  std::printf(g_fail ? "result: %d FAILED\n" : "result: all passed\n", g_fail);
   return g_fail ? 1 : 0;
 }

@@ -1,3 +1,20 @@
+// splog_cli.cpp - summary, comparison and zoom of splog files (JSON schema v1)
+//   (also available as "splog summary / compare / zoom / decode"; usage lines below)
+//
+// Contract (schema v1)
+//   - "schema_version": 1 at the root
+//   - every index is 0-based; ranges are half-open [start, end). Same for zoom input and output
+//   - float32 values are {"value": number|"NaN"|"Inf"|"-Inf", "bits": "0x%08x"}. bits is authoritative; -0.0 is told apart by bits
+//   - status is "ok" | "truncated" | "corrupt"; valid_samples is the number of points read correctly
+//   - corrupt_blocks is [{"block", "start", "end", "reason"}]. end == null means nothing after it could be read
+//   - anomalies are "detected_anomalies" (points the detector put in B), always output together with "detector"
+//     (k, adaptive, sigma0, M, L, step_rule)
+//   - version 4: "series" holds the source type, decimal digits, unit and time axis. Values are real values
+//     (integer x 10^scale_exp). With a time axis, positions get "*_time" (ISO 8601, start + index x period) and
+//     lengths get "duration_s"
+// The CLI is outside the zero-allocation guarantee (the core StreamDecoder allocates nothing).
+//
+// (日本語)
 // splog_cli.cpp — splog ファイルの要約・比較・拡大表示（JSON スキーマ v1）
 //
 //   splog-cli summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N] [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a] [--timing]
@@ -33,7 +50,7 @@
 
 using namespace splog;
 
-// ------------------------------------------------------------------ 入出力
+// ------------------------------------------------------------------ I/O
 struct FileSrc {
   FILE* f = nullptr;
   static size_t read(void* u, void* dst, size_t n) {
@@ -53,7 +70,7 @@ struct FileSrc {
 };
 static char g_vbuf[2][1 << 20];
 
-struct Out {   // 小さな JSON 書き出し
+struct Out {   // small JSON writer
   std::string s;
   void raw(const char* t) { s += t; }
   void f(const char* fmt, ...) {
@@ -72,7 +89,7 @@ struct Out {   // 小さな JSON 書き出し
     }
     s += '"';
   }
-  void num(double v) {   // 派生量（平均・差など）。有限でなければ null
+  void num(double v) {   // derived quantities (means, differences, ...). null if not finite
     if (!std::isfinite(v)) { raw("null"); return; }
     f("%.9g", v);
   }
@@ -82,14 +99,14 @@ static const char* status_name(Status s) {
   switch (s) { case Status::Ok: return "ok"; case Status::Truncated: return "truncated"; case Status::Corrupt: return "corrupt"; default: return "io_error"; }
 }
 
-// 値の書き方。版 4 で小数を整数として格納したファイルは、実際の値 = 整数 × 10^sc
+// How values are written. In version 4 files that store decimals as integers, real value = integer x 10^sc
 struct VT { DType dt = DType::I32; int sc = 0; double mul = 1; };
 static VT vt_of(const FileInfo& fi) {
   VT v; v.dt = fi.dtype;
   if (fi.has_meta && fi.dtype == DType::I32 && fi.meta.scale_exp) { v.sc = fi.meta.scale_exp; v.mul = std::pow(10.0, v.sc); }
   return v;
 }
-// 生の 4 バイト値を書く。int32 は整数（scale があれば正確な小数）、float32 は {"value", "bits"}
+// Writes a raw 4-byte value. int32 as an integer (an exact decimal if scaled), float32 as {"value", "bits"}
 static void put_value(Out& o, uint32_t raw, const VT& vt) {
   const DType t = vt.dt;
   if (t == DType::I32) {
@@ -109,14 +126,14 @@ static bool finite_raw(uint32_t raw, DType t) {
   float x; std::memcpy(&x, &raw, 4);
   return std::isfinite(x);
 }
-// σ0（順序保存写像の単位）を、本線平均付近の値の単位へ換算する（参考値）
+// Converts sigma0 (in units of the order-preserving map) to value units near the mainline mean (for reference)
 static double ulp_near(double v, DType t) {
   if (t == DType::I32) return 1.0;
   float x = static_cast<float>(std::isfinite(v) ? std::fabs(v) : 1.0);
   return static_cast<double>(std::nextafter(x, INFINITY) - x);
 }
 
-// 時間軸（版 4）。i 番目の時刻 = 開始 + i × 周期
+// Time axis (version 4). Time of point i = start + i x period
 struct TimeAxis {
   bool start = false, period = false, naive = true;
   int64_t t0 = 0; double p = 0; int off = 0, frac = 0;
@@ -133,7 +150,7 @@ struct TimeAxis {
     frac = splog_io::frac_digits_for(period ? p : 1.0, t0);
   }
   bool has_time() const { return start && period; }
-  // 時刻（ns）。直前の錨（時刻の飛びの後ろの点の実際の時刻）から周期で進める
+  // Time (ns). Advances by the period from the previous anchor (the real time of the point after a time jump)
   int64_t ns_at(uint64_t i, int upto = -1) const {
     uint64_t bi = 0; int64_t bt = t0;
     const int lim = upto < 0 ? na : upto;
@@ -142,12 +159,12 @@ struct TimeAxis {
   }
   std::string at(uint64_t i) const { return splog_io::format_iso(ns_at(i), off, naive, frac); }
   bool approx_after(uint64_t end) const { return irregular > static_cast<uint32_t>(na) && first_irregular > 0 && end > first_irregular; }
-  // ,"key":"時刻" を足す（時間軸が無ければ何もしない）
+  // appends ,"key":"time" (does nothing without a time axis)
   void put(Out& o, const char* key, uint64_t i) const { if (has_time()) { o.f(",\"%s\":", key); o.str(at(i)); } }
   void put_dur(Out& o, const char* key, uint64_t n) const { if (period) { o.f(",\"%s\":", key); o.num(double(n) * p); } }
 };
 
-// ------------------------------------------------------------------ 解析（summary と compare の共通部分）
+// ------------------------------------------------------------------ analysis (shared by summary and compare)
 struct Opt {
   uint32_t merge_gap = 0;
   size_t top_events = 20, top_blocks = 10, outliers = 3, max_steps = 50, max_notable = 40;
@@ -159,8 +176,8 @@ struct BlkRec {
   uint64_t base; uint32_t n, nb; bool stats;
   uint32_t min_raw, max_raw, nsteps, step_pos; double mean; float step_delta;
 };
-struct Event {   // 異常の塊（gap ≤ merge_gap で連結）
-  uint64_t start, end, peak_idx; uint32_t peak_raw; double dev;   // dev = 頂点の値 − そのブロックの本線平均
+struct Event {   // a cluster of anomalies (joined when gap <= merge_gap)
+  uint64_t start, end, peak_idx; uint32_t peak_raw; double dev;   // dev = peak value - mainline mean of that block
 };
 
 struct StuckInfo { uint32_t raw; uint64_t count, first, last; uint64_t dec[10]; };
@@ -173,27 +190,27 @@ struct Analysis {
   TimeAxis ta{};
   Status st = Status::Ok, end_st = Status::Ok;
   Fail stop_reason = Fail::None;
-  bool stopped = false;               // 破損で途中から先を読めていない
-  uint64_t valid = 0, seen = 0;       // seen = 位置が分かっている点数（破損ブロックの点数を含む）
+  bool stopped = false;               // stopped early because of corruption
+  uint64_t valid = 0, seen = 0;       // seen = points whose positions are known (including points in corrupt blocks)
   bool trailer_ok = false; uint64_t trailer_total = 0;
   std::vector<CorruptRec> corrupt;
   std::vector<BlkRec> blocks;
-  // 異常
+  // anomalies
   uint64_t nB = 0, max_run = 0, nclusters = 0, nonfinite = 0, zero = 0;
-  std::vector<Event> events;          // すべての事象
-  std::vector<Event> top;             // 張り付き値以外の事象の |dev| 上位（--all-events なら全部）
-  uint64_t stuck_events = 0;          // 頂点が張り付き候補の値だった事象（top から除外）
-  std::vector<StuckInfo> stuck;       // 張り付き候補（位置つき）
-  std::vector<float> absdev;          // 点ごとの |値 − ブロック平均|
+  std::vector<Event> events;          // all events
+  std::vector<Event> top;             // top events by |dev|, excluding stuck values (all of them with --all-events)
+  uint64_t stuck_events = 0;          // events whose peak is a stuck-value candidate (excluded from top)
+  std::vector<StuckInfo> stuck;       // stuck-value candidates (with positions)
+  std::vector<float> absdev;          // |value - block mean| per point
   std::unordered_map<uint32_t, uint64_t> freq;
-  uint64_t hist_sigma[5] = {0, 0, 0, 0, 0};   // |dev|/σ: <10, 10–100, 100–1000, ≥1000, 不明
-  // 本線（版 3 のブロック統計から）
+  uint64_t hist_sigma[5] = {0, 0, 0, 0, 0};   // |dev|/sigma: <10, 10-100, 100-1000, >=1000, unknown
+  // mainline (from the version 3 block statistics)
   bool stats = false;
   uint64_t nA = 0; double wsum = 0; uint32_t gmin = 0, gmax = 0; uint64_t gmin_blk = 0, gmax_blk = 0; bool have_minmax = false;
-  int64_t gmin_idx = -1, gmax_idx = -1;   // 本線 min/max の正確な位置（そのブロックだけ展開して求める）
-  uint64_t gmin_run[2] = {0, 0}, gmax_run[2] = {0, 0};   // その点を含み、同じ値が続く区間 [start, end)（ブロックをまたいでよい）
-  double sigma_value = 0;             // σ0 を値の単位に換算したもの（参考）
-  // notable_blocks（選択済み）と、そのブロックの本線 min/max の位置
+  int64_t gmin_idx = -1, gmax_idx = -1;   // exact positions of the mainline min/max (found by decompressing only that block)
+  uint64_t gmin_run[2] = {0, 0}, gmax_run[2] = {0, 0};   // run [start, end) containing that point where the same value continues (may cross blocks)
+  double sigma_value = 0;             // sigma0 converted to value units (for reference)
+  // notable_blocks (selected) and the positions of their mainline min/max
   std::vector<std::vector<const char*>> why;
   std::vector<size_t> notable;
   size_t notable_total = 0;
@@ -238,7 +255,7 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
   static uint64_t ib[2][4096];
   BlockIndex idx; idx.reset(ib[slot], 4096);
 
-  a.sigma_value = a.fi.sigma0;   // 確定は最後（平均が分かってから）
+  a.sigma_value = a.fi.sigma0;   // finalized at the end (once the mean is known)
   const bool reached_end = sd.scan([&](uint64_t i, uint32_t raw) { pend.emplace_back(i, raw); },
           [&](uint64_t base, const BlockHdr& h) {
             const double mean = h.has_stats ? h.mean : NAN;
@@ -284,12 +301,12 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
   a.end_st = reached_end ? sd.end_status() : sd.status();
   a.trailer_ok = sd.trailer_ok();
   a.trailer_total = sd.trailer_total();
-  if (a.end_st == Status::Corrupt || a.end_st == Status::IoError) {   // 飛ばせない破損で止まった
+  if (a.end_st == Status::Corrupt || a.end_st == Status::IoError) {   // stopped at corruption that cannot be skipped
     a.stopped = true;
     a.stop_reason = sd.fail_reason();
     a.corrupt.push_back({sd.fail_block(), a.seen, -1, sd.fail_reason()});
   }
-  // σ0 を値の単位へ（参考値）。int32 は 1 LSB = 1
+  // sigma0 in value units (for reference). For int32, 1 LSB = 1
   double gmean = a.nA ? a.wsum / a.nA : NAN;
   a.sigma_value = a.fi.sigma0 * ulp_near(gmean, dt);
   for (float d : a.absdev) {
@@ -297,14 +314,14 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
     double z = d / a.sigma_value;
     ++a.hist_sigma[z < 10 ? 0 : z < 100 ? 1 : z < 1000 ? 2 : 3];
   }
-  post_analyze(a, opt, sd, idx);   // 張り付き候補の位置、top_events、notable_blocks、min/max の位置（ファイルを開いたまま）
+  post_analyze(a, opt, sd, idx);   // stuck-value positions, top_events, notable_blocks, min/max positions (with the file still open)
   std::fclose(src.f);
   a.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return true;
 }
 
-// ---- 派生量
-static double quantile(std::vector<float>& v, double q) {   // 有限値だけ（v は並べ替わる）
+// ---- derived quantities
+static double quantile(std::vector<float>& v, double q) {   // finite values only (v gets reordered)
   if (v.empty()) return NAN;
   size_t k = static_cast<size_t>(q * (v.size() - 1) + 0.5);
   std::nth_element(v.begin(), v.begin() + k, v.end());
@@ -321,8 +338,8 @@ static Quant quantiles(const Analysis& a) {
   q.p50 = quantile(v, 0.5); q.p90 = quantile(v, 0.9); q.p99 = quantile(v, 0.99);
   return q;
 }
-// 全体（位置が分かっている範囲 [0, seen)）を 10 等分し、各区間の異常件数と、正しく読めた点数を数える。
-// ブロック内の分布は一様とみなして按分する（ブロック 4,096 点 ≪ 全体の 1/10 を想定）。
+// Splits the whole range with known positions [0, seen) into 10 equal parts and counts anomalies and correctly read points in each.
+// Points within a block are assumed uniform and apportioned (assumes a 4,096-point block << 1/10 of the whole).
 static void decile_counts(const Analysis& a, double cnt[10], double pts[10]) {
   for (int k = 0; k < 10; ++k) cnt[k] = pts[k] = 0;
   const uint64_t tot = a.seen;
@@ -337,14 +354,14 @@ static void decile_counts(const Analysis& a, double cnt[10], double pts[10]) {
     }
   }
 }
-static std::vector<double> deciles(const Analysis& a) {   // 全異常のうち各区間に入る割合（share）
+static std::vector<double> deciles(const Analysis& a) {   // share of all anomalies that falls in each part
   double c[10], p[10];
   decile_counts(a, c, p);
   std::vector<double> d(10, 0.0);
   if (a.nB) for (int k = 0; k < 10; ++k) d[k] = c[k] / double(a.nB);
   return d;
 }
-static std::vector<double> decile_rates(const Analysis& a) {   // 各区間の異常率（件数 ÷ 点数）
+static std::vector<double> decile_rates(const Analysis& a) {   // anomaly rate of each part (count / points)
   double c[10], p[10];
   decile_counts(a, c, p);
   std::vector<double> d(10, 0.0);
@@ -353,11 +370,11 @@ static std::vector<double> decile_rates(const Analysis& a) {   // 各区間の�
 }
 struct Stuck { uint32_t raw; uint64_t count; };
 static std::vector<Stuck> stuck_values(const Analysis& a, size_t maxn = 5) {
-  // 同じ値が何度も B に入っている = 張り付き値（0 落ち・上限レール）の候補
+  // The same value entering B many times = candidate stuck value (drop to 0, upper rail)
   std::vector<Stuck> v;
   const uint64_t thr = std::max<uint64_t>(5, a.nB / 100);
-  // 量子化された実データ（12 bit の心電図など）では、基線付近のありふれた値も B に何度も現れる。
-  // 張り付き値は「その値だけ」が突出するので、隣の値（生の 4 バイトで ±1）の件数の 4 倍以上あるものに限る。
+  // In quantized real data (12-bit ECG etc.), common values near the baseline also show up in B many times.
+  // A stuck value stands out on its own, so require at least 4x the count of its neighbours (raw 4 bytes +-1).
   auto cnt = [&](uint32_t r) { auto it = a.freq.find(r); return it == a.freq.end() ? uint64_t(0) : it->second; };
   for (auto& kv : a.freq) {
     if (kv.second < thr) continue;
@@ -370,10 +387,10 @@ static std::vector<Stuck> stuck_values(const Analysis& a, size_t maxn = 5) {
 }
 static double gmean(const Analysis& a) { return a.nA ? a.wsum / a.nA : NAN; }
 
-// ---- 共通の JSON 部品
+// ---- shared JSON parts
 static void put_detector(Out& o, const Analysis& a) {
   const FileInfo& fi = a.fi;
-  if (!fi.has_config) {   // 版 1/2: 設定はファイルに無い
+  if (!fi.has_config) {   // versions 1/2: the settings are not in the file
     o.raw("{\"known\":false,\"note\":\"format v1/v2 does not record detector config\"}");
     return;
   }
@@ -445,7 +462,7 @@ static std::vector<StepC> step_list(const Analysis& a) {
   for (size_t i = 0; i < B.size(); ++i) {
     if (!B[i].stats || !B[i].nsteps) continue;
     double sh = NAN;
-    // 前後のブロックが連続している（間に破損ブロックがない）ときだけ
+    // only when the neighbouring blocks are contiguous (no corrupt block in between)
     if (i > 0 && i + 1 < B.size() && mean_ok(i - 1) && mean_ok(i + 1) && B[i - 1].base + B[i - 1].n == B[i].base && B[i].base + B[i].n == B[i + 1].base)
       sh = B[i + 1].mean - B[i - 1].mean;
     bool pers = std::isfinite(sh) && std::fabs(sh) >= 0.5 * std::fabs(B[i].step_delta) && (sh > 0) == (B[i].step_delta > 0);
@@ -454,9 +471,9 @@ static std::vector<StepC> step_list(const Analysis& a) {
   return v;
 }
 
-// ---- 解析の後処理（ファイルを開いたまま呼ぶ）
+// ---- post-processing of the analysis (called with the file still open)
 static int64_t locate_in_block(Analysis& a, StreamDecoder& sd, const BlockIndex& idx, uint64_t blk, uint32_t raw) {
-  // ブロック blk を展開し、本線（B でない点）で値が raw の最初の点の index を返す。見つからなければ -1
+  // Decompresses block blk and returns the index of the first mainline (non-B) point with value raw, or -1
   static uint32_t buf[kBlock];
   static uint8_t isb[kBlock];
   const uint64_t base = blk * kBlock;
@@ -467,8 +484,8 @@ static int64_t locate_in_block(Analysis& a, StreamDecoder& sd, const BlockIndex&
   for (size_t i = 0; i < got; ++i) if (!isb[i] && buf[i] == raw) return static_cast<int64_t>(base + i);
   return -1;
 }
-// i0 を含み、値が raw の点が連続する区間 [start, end) を求める（B の点も含める。読めないブロックや末尾で止める）。
-// ブロック単位で展開し、前後に最大 max_blocks ブロックまで。
+// Finds the run [start, end) of consecutive points with value raw containing i0 (B points included; stops at unreadable blocks or the end).
+// Decompresses block by block, up to max_blocks blocks each way.
 static void run_extent(Analysis& a, StreamDecoder& sd, const BlockIndex& idx, uint64_t i0, uint32_t raw, uint64_t out[2], uint64_t max_blocks = 4096) {
   static uint32_t buf[kBlock];
   out[0] = i0; out[1] = i0 + 1;
@@ -476,7 +493,7 @@ static void run_extent(Analysis& a, StreamDecoder& sd, const BlockIndex& idx, ui
     auto it = std::lower_bound(a.blocks.begin(), a.blocks.end(), blk * kBlock, [](const BlkRec& b, uint64_t x) { return b.base < x; });
     return (it == a.blocks.end() || it->base != blk * kBlock) ? nullptr : &*it;
   };
-  // 前へ
+  // backwards
   for (uint64_t blk = i0 / kBlock, k = 0; k < max_blocks; ++blk, ++k) {
     const BlkRec* b = block_of(blk);
     if (!b) break;
@@ -487,13 +504,13 @@ static void run_extent(Analysis& a, StreamDecoder& sd, const BlockIndex& idx, ui
     out[1] = b->base + j;
     if (j < b->n) break;
   }
-  // 後ろへ
+  // forwards
   for (uint64_t blk = i0 / kBlock, k = 0; k < max_blocks; --blk, ++k) {
     const BlkRec* b = block_of(blk);
     if (!b) break;
     size_t got = sd.decode_range(b->base, b->n, buf, &idx);
     if (got == SIZE_MAX || got < b->n) break;
-    size_t j = out[0] - b->base;   // [b->base, out[0]) を後ろから見る
+    size_t j = out[0] - b->base;   // look at [b->base, out[0]) from the back
     while (j > 0 && buf[j - 1] == raw) --j;
     out[0] = b->base + j;
     if (j > 0 || blk == 0) break;
@@ -503,7 +520,7 @@ static void select_notable(Analysis& a, const Opt& opt);
 
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
   const DType dt = a.fi.dtype;
-  // 1. 張り付き候補と、その位置（B だけをもう一度走査。1,000 万点で数 ms）
+  // 1. stuck-value candidates and their positions (scan B once more; a few ms for 10M points)
   auto sv = stuck_values(a, 5);
   for (auto& x : sv) { StuckInfo si{}; si.raw = x.raw; si.count = x.count; si.first = UINT64_MAX; a.stuck.push_back(si); }
   if (!a.stuck.empty() && a.seen) {
@@ -517,7 +534,7 @@ static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const B
       }
     }, [](uint64_t, const BlockHdr&) {});
   }
-  // 2. top_events（頂点が張り付き候補の値の事象は除き、件数だけ数える）
+  // 2. top_events (events whose peak is a stuck-value candidate are excluded and only counted)
   auto absd = [](double d) { return std::isfinite(d) ? std::fabs(d) : -1.0; };
   auto is_stuck = [&](uint32_t raw) { for (auto& si : a.stuck) if (si.raw == raw) return true; return false; };
   for (auto& e : a.events) { if (is_stuck(e.peak_raw)) ++a.stuck_events; else a.top.push_back(e); }
@@ -525,14 +542,14 @@ static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const B
   const size_t K = opt.all_events ? a.top.size() : std::min(a.top.size(), opt.top_events);
   std::partial_sort(a.top.begin(), a.top.begin() + K, a.top.end(), cmp);
   a.top.resize(K);
-  // 3. 本線 min/max の正確な位置
+  // 3. exact positions of the mainline min/max
   if (a.have_minmax) {
     a.gmin_idx = locate_in_block(a, sd, idx, a.gmin_blk, a.gmin);
     a.gmax_idx = locate_in_block(a, sd, idx, a.gmax_blk, a.gmax);
     if (a.gmin_idx >= 0) run_extent(a, sd, idx, static_cast<uint64_t>(a.gmin_idx), a.gmin, a.gmin_run);
     if (a.gmax_idx >= 0) run_extent(a, sd, idx, static_cast<uint64_t>(a.gmax_idx), a.gmax, a.gmax_run);
   }
-  // 4. notable_blocks の選択と、外れ値ブロックの本線 min/max の位置
+  // 4. choose notable_blocks, and the mainline min/max positions of outlier blocks
   select_notable(a, opt);
   for (size_t r = 0; r < a.notable.size(); ++r) {
     const BlkRec& b = a.blocks[a.notable[r]];
@@ -550,12 +567,12 @@ static void select_notable(Analysis& a, const Opt& opt) {
   why.assign(nb, {});
   if (a.stats) {
     for (auto& st : step_list(a)) if (st.persistent) why[st.blk].push_back("step");
-    // B 件数の上位
+    // top by B count
     std::vector<size_t> ord;
     for (size_t i = 0; i < nb; ++i) if (a.blocks[i].nb) ord.push_back(i);
     std::sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return a.blocks[x].nb != a.blocks[y].nb ? a.blocks[x].nb > a.blocks[y].nb : x < y; });
     for (size_t r = 0; r < ord.size() && r < opt.top_blocks; ++r) why[ord[r]].push_back("top_anomaly_count");
-    // 平均・幅の外れ: 近傍 ±5 ブロックの中央値からのずれを、全体の MAD で割った z
+    // outliers in mean / range: deviation from the median of the +-5 neighbouring blocks, divided by the overall MAD (z)
     auto outl = [&](auto val, const char* hi, const char* lo) {
       std::vector<double> v(nb, NAN), res(nb, NAN);
       for (size_t i = 0; i < nb; ++i) if (a.blocks[i].stats && a.blocks[i].n > a.blocks[i].nb) v[i] = val(a.blocks[i]);
@@ -582,7 +599,7 @@ static void select_notable(Analysis& a, const Opt& opt) {
     outl([](const BlkRec& b) { return b.mean; }, "mean_high", "mean_low");
     outl([&](const BlkRec& b) { return raw_value(b.max_raw, a.fi.dtype) - raw_value(b.min_raw, a.fi.dtype); }, "range_wide", "range_narrow");
   }
-  // 「step だけ」のブロックは step_candidates と重複するので出さない
+  // blocks that are "step only" duplicate step_candidates, so they are not output
   auto other = [&](size_t i) { for (auto r : why[i]) if (std::strcmp(r, "step") != 0) return true; return false; };
   std::vector<size_t> sel;
   for (size_t i = 0; i < nb; ++i) if (other(i)) sel.push_back(i);
@@ -597,7 +614,7 @@ static void select_notable(Analysis& a, const Opt& opt) {
   a.notable = sel;
 }
 
-// 系列の情報（版 4）。版 1〜3 は {"known": false}
+// Series info (version 4). {"known": false} for versions 1-3
 static void put_series(Out& o, const Analysis& a) {
   const FileInfo& fi = a.fi;
   if (!fi.has_meta) { o.raw("{\"known\":false,\"note\":\"format v1-v3 does not record source type, unit or time axis\"}"); return; }
@@ -619,7 +636,7 @@ static void put_series(Out& o, const Analysis& a) {
   if (t.has_time() && a.seen) { o.raw(",\"end\":"); o.str(t.at(a.seen)); }
   if (t.period && a.seen) { o.raw(",\"total_duration_s\":"); o.num(double(a.seen) * t.p); }
   o.f(",\"irregular_intervals\":%" PRIu32, t.irregular);
-  if (t.has_time() && t.na) {   // 時刻の飛び: その点の実際の時刻と、周期どおりなら来るはずの時刻との差
+  if (t.has_time() && t.na) {   // time jump: difference between the real time at that point and the time expected from the period
     o.raw(",\"time_jumps\":[");
     for (int k = 0; k < t.na; ++k) {
       if (k) o.raw(",");
@@ -655,14 +672,14 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   if (a.stats) {
     o.f(",\"mainline_samples\":%" PRIu64 ",\"mainline_min\":", a.nA); put_value(o, a.gmin, a.vt);
     o.raw(",\"mainline_max\":"); put_value(o, a.gmax, a.vt);
-    // どのブロックにあるか（最初に現れたブロック）。zoom の手がかり
+    // which block it is in (the first block where it appears); a hint for zoom
     o.f(",\"mainline_min_block\":%" PRIu64 ",\"mainline_max_block\":%" PRIu64, a.gmin_blk, a.gmax_blk);
-    // 正確な位置（そのブロックの本線で最初に現れる点）。zoom --center にそのまま渡せる
+    // exact position (first point in that block's mainline); can be passed to zoom --center as is
     o.raw(",\"mainline_min_index\":"); if (a.gmin_idx >= 0) o.f("%" PRId64, a.gmin_idx); else o.raw("null");
     if (a.gmin_idx >= 0) a.ta.put(o, "mainline_min_time", static_cast<uint64_t>(a.gmin_idx));
     o.raw(",\"mainline_max_index\":"); if (a.gmax_idx >= 0) o.f("%" PRId64, a.gmax_idx); else o.raw("null");
     if (a.gmax_idx >= 0) a.ta.put(o, "mainline_max_time", static_cast<uint64_t>(a.gmax_idx));
-    // その点を含み、同じ値がそのまま続く区間 [start, end)。length > 1 ならドロップアウト・張り付きの区間そのもの
+    // run [start, end) containing that point where the same value continues. length > 1 is the dropout / stuck run itself
     auto put_run = [&](const char* k, int64_t at, const uint64_t r[2]) {
       o.f(",\"%s\":", k);
       if (at < 0) { o.raw("null"); return; }
@@ -686,11 +703,11 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   o.raw(",\"abs_diff_from_block_mean\":"); put_quant(o, q, a.vt.mul);
   o.f(",\"amplitude_sigma_hist\":{\"lt10\":%" PRIu64 ",\"10_100\":%" PRIu64 ",\"100_1000\":%" PRIu64 ",\"ge1000\":%" PRIu64 ",\"unknown\":%" PRIu64 "}",
       a.hist_sigma[0], a.hist_sigma[1], a.hist_sigma[2], a.hist_sigma[3], a.hist_sigma[4]);
-  // 10 分位: share = 全異常のうちその区間に入る割合（合計 1）、rate = その区間の異常率（件数 ÷ 点数）
+  // deciles: share = fraction of all anomalies in that part (sums to 1), rate = anomaly rate of that part (count / points)
   auto rate = decile_rates(a);
   o.raw(",\"anomaly_rate_by_decile\":[");
   for (int k = 0; k < 10; ++k) { if (k) o.raw(","); if (std::isfinite(rate[k])) o.f("%.5f", rate[k]); else o.raw("null"); }
-  // 張り付き候補の値を除いた異常率（スパイクなど、張り付き以外の異常がどこで増えたかを見る）。候補が無ければ上と同じ
+  // anomaly rate without stuck-value candidates (shows where non-stuck anomalies such as spikes increased). Same as above if there are no candidates
   {
     double c10[10], p10[10];
     decile_counts(a, c10, p10);
@@ -723,9 +740,9 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   o.f(",\"top_events_shown\":%zu,\"top_events\":[", a.top.size());
   for (size_t i = 0; i < a.top.size(); ++i) { if (i) o.raw(","); put_event(o, a.top[i], a); }
   o.raw("]}");
-  // step_candidates（版 3: ブロックごとに最大の 1 つと件数）。
-  // level_shift = 次のブロックの本線平均 − 前のブロックの本線平均。|level_shift| ≥ |jump|/2 なら persistent
-  // （M 点より長いスパイクもステップと判定されるが、戻るので水準は変わらない）
+  // step_candidates (version 3: the largest per block, plus the count).
+  // level_shift = mainline mean of the next block - mainline mean of the previous block. persistent if |level_shift| >= |jump|/2
+  // (spikes longer than M points are also detected as steps, but they return, so the level does not change)
   const auto steps = step_list(a);
   {
     std::vector<size_t> pick(steps.size());
@@ -764,7 +781,7 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   for (size_t r = 0; r < a.notable.size(); ++r) {
     if (r) o.raw(",");
     put_block(o, a.blocks[a.notable[r]], a, &a.why[a.notable[r]]);
-    if (a.nmin_idx[r] >= 0 || a.nmax_idx[r] >= 0) {   // 末尾の } の前に位置を足す
+    if (a.nmin_idx[r] >= 0 || a.nmax_idx[r] >= 0) {   // add the positions before the closing }
       o.s.pop_back();
       o.raw(",\"min_index\":"); if (a.nmin_idx[r] >= 0) o.f("%" PRId64, a.nmin_idx[r]); else o.raw("null");
       if (a.nmin_idx[r] >= 0) a.ta.put(o, "min_time", static_cast<uint64_t>(a.nmin_idx[r]));
@@ -794,7 +811,7 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
   o.raw("]");
   if (!A.opened || !B.opened) { o.raw(",\"error\":\"cannot_open\"}"); return 2; }
   o.raw(",\"series\":["); put_series(o, A); o.raw(","); put_series(o, B); o.raw("]");
-  // 設定の違い（sigma0 は除外。両方の値を並べるだけ）
+  // setting differences (sigma0 excluded; both values are just listed)
   const FileInfo &fa = A.fi, &fb = B.fi;
   std::string diff;
   Out d;
@@ -814,7 +831,7 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
   o.raw(",\"sigma0_approx\":"); pair_num(o, A.sigma_value * A.vt.mul, B.sigma_value * B.vt.mul);
   if (mism && opt.strict) { o.raw(",\"error\":\"config_mismatch\",\"note\":\"--strict: comparison not performed\"}"); return 3; }
   if (mism) o.raw(",\"warning\":\"detector config differs; anomaly counts are not directly comparable\"");
-  // 異常
+  // anomalies
   Quant qa = quantiles(A), qb = quantiles(B);
   o.raw(",\"detected_anomalies\":{\"count\":"); pair_u(o, A.nB, B.nB);
   o.f(",\"delta\":%" PRId64 ",\"rate\":", static_cast<int64_t>(B.nB) - static_cast<int64_t>(A.nB));
@@ -831,7 +848,7 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
   const char* hn[5] = {"lt10", "10_100", "100_1000", "ge1000", "unknown"};
   for (int k = 0; k < 5; ++k) { if (k) o.raw(","); o.f("\"%s\":", hn[k]); pair_u(o, A.hist_sigma[k], B.hist_sigma[k]); }
   o.raw("}}");
-  // 張り付き値（0 落ち・レール）
+  // stuck values (drops to 0, rails)
   int64_t stuck_delta = 0;
   o.raw(",\"stuck_values\":{\"zero_valued\":"); pair_u(o, A.zero, B.zero);
   {
@@ -851,14 +868,14 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
     }
     o.raw("]}");
   }
-  // 異常件数の差の内訳: 張り付き候補の値（両ファイルの候補の和集合）と、それ以外（スパイク・ステップ・ドロップアウト等）
+  // breakdown of the anomaly count difference: stuck-value candidates (union of both files) and the rest (spikes, steps, dropouts, ...)
   {
     const int64_t tot = static_cast<int64_t>(B.nB) - static_cast<int64_t>(A.nB);
     o.f(",\"delta_breakdown\":{\"total\":%" PRId64 ",\"stuck_values\":%" PRId64 ",\"other\":%" PRId64
         ",\"note\":\"delta = B - A; stuck_values = sum of deltas over stuck_values.candidates; other = the rest (spikes, steps, dropouts...)\"}",
         tot, stuck_delta, tot - stuck_delta);
   }
-  // 位置の偏り（全体を 10 等分）。rate = 区間の異常率（件数 ÷ 点数）、share = 全異常のうちその区間に入る割合
+  // positional skew (whole range in 10 parts). rate = anomaly rate of the part (count / points), share = fraction of all anomalies in the part
   {
     auto put10 = [&](const std::vector<double>& v, const char* fmt) {
       o.raw("[");
@@ -872,7 +889,7 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
     o.raw("],\"anomaly_share_by_decile\":["); put10(da, "%.3f"); o.raw(","); put10(db, "%.3f");
     o.f("],\"max_rate_shift\":%.5f,\"at_decile\":%d}", mx, at);
   }
-  // 差が出ている範囲: 8 ブロックの窓ごとに B 件数の差を見て、|差| > 4·sqrt(合計+1) の窓を連結（間 1 窓まで）。|差| の大きい順に 5 件、開始順に並べる
+  // ranges that differ: compare B counts per 8-block window, join windows with |diff| > 4*sqrt(total+1) (gaps up to 1 window). Top 5 by |diff|, sorted by start
   {
     const size_t W = 8;
     size_t nbk = 0;
@@ -887,7 +904,7 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
     for (size_t w = 0; w < nw; ++w) {
       uint64_t sa2 = 0, sb2 = 0, qa2 = 0, qb2 = 0;
       for (size_t i = w * W; i < std::min(nbk, (w + 1) * W); ++i) { sa2 += ca[i]; sb2 += cb[i]; qa2 += pa[i]; qb2 += pb[i]; }
-      if (!qa2 || !qb2) continue;   // どちらかが読めない窓は比べない
+      if (!qa2 || !qb2) continue;   // skip windows that cannot be read in either file
       int64_t dd = static_cast<int64_t>(sb2) - static_cast<int64_t>(sa2);
       if (std::fabs(double(dd)) <= 4.0 * std::sqrt(double(sa2 + sb2) + 1.0)) continue;
       if (!rg.empty() && last_flag != SIZE_MAX && w - last_flag <= 2 && (rg.back().d > 0) == (dd > 0)) {
@@ -913,7 +930,7 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
     }
     o.raw("]");
   }
-  // 本線とステップ
+  // mainline and steps
   o.raw(",\"mainline\":{\"stats_available\":");
   o.f("[%s,%s]", A.stats ? "true" : "false", B.stats ? "true" : "false");
   o.raw(",\"mean\":"); pair_num(o, gmean(A) * ma, gmean(B) * mb);
@@ -937,8 +954,8 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
 static int zoom(const std::string& path, uint64_t start, uint64_t count, bool csv, StreamDecoder& sd, Out& o, double& ms) {
   auto t0 = std::chrono::steady_clock::now();
   FileSrc src; src.f = splog_platform::u8fopen(path, "rb");
-  if (!src.f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 2; }
-  std::setvbuf(src.f, g_vbuf[0], _IOFBF, 1 << 16);   // 範囲読みなのでバッファは小さく
+  if (!src.f) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), path.c_str()); return 2; }
+  std::setvbuf(src.f, g_vbuf[0], _IOFBF, 1 << 16);   // range reads, so a small buffer
   Analysis a; a.path = path;
   if (!sd.open(src.reader())) {
     o.f("{\"schema_version\":1,\"command\":\"zoom\",\"status\":\"corrupt\",\"reason\":\"%s\"}", fail_name(sd.fail_reason()));
@@ -947,22 +964,22 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
   a.fi = sd.info();
   a.vt = vt_of(a.fi); a.ta.init(a.fi);
   const DType dt = a.fi.dtype;
-  // 索引（ヘッダだけ辿る、1,000 万点で約 1 ms）。破損ヘッダで止まっても、そこまでの索引は使える
+  // index (walks headers only; about 1 ms for 10M points). Even if it stops at a corrupt header, the index up to there is usable
   static uint64_t ib[4096];
   BlockIndex idx; idx.reset(ib, 4096);
   sd.build_index(idx);
   Status ist = sd.status();
-  const uint64_t avail = idx.total;   // ヘッダで確認できた点数
+  const uint64_t avail = idx.total;   // points confirmed by the headers
   std::vector<uint32_t> val(count);
   std::vector<uint8_t> flag(count, 0), have(count, 0);
   struct Bad { uint64_t block, s, e; Fail r; };
   std::vector<Bad> bad;
   Status st = Status::Ok;
   uint64_t end = start + count;
-  // ブロックごとに復元。壊れたブロックは理由を記録して次へ
+  // decode block by block; record the reason for corrupt blocks and move on
   for (uint64_t b = start / kBlock; b * kBlock < end; ++b) {
     uint64_t s = std::max<uint64_t>(start, b * kBlock), e = std::min<uint64_t>(end, (b + 1) * kBlock);
-    if (ist != Status::Ok && s >= avail) {   // 索引の先（切れ・破損ヘッダ）
+    if (ist != Status::Ok && s >= avail) {   // beyond the index (cut or corrupt header)
       if (ist == Status::Corrupt) { bad.push_back({b, s, end, sd.fail_reason() == Fail::None ? Fail::HeaderCrc : sd.fail_reason()}); st = Status::Corrupt; }
       else st = Status::Truncated;
       break;
@@ -975,12 +992,12 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
       continue;
     }
     std::memset(have.data() + (s - start), 1, got);
-    if (got < e - s) { if (st == Status::Ok) st = sd.status() == Status::Ok ? Status::Ok : sd.status(); break; }   // データ末尾
+    if (got < e - s) { if (st == Status::Ok) st = sd.status() == Status::Ok ? Status::Ok : sd.status(); break; }   // end of data
   }
   if (ist == Status::Corrupt && st == Status::Ok && end > avail) st = Status::Corrupt;
   uint64_t nret = 0;
   for (uint64_t i = 0; i < count; ++i) nret += have[i];
-  // 実際のデータ末尾（範囲がはみ出した場合）
+  // real end of the data (if the range sticks out)
   uint64_t data_end = avail;
   std::fclose(src.f);
   ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1012,12 +1029,12 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
   if (end > data_end && ist == Status::Ok) o.f(",\"data_end\":%" PRIu64, data_end);
   if (a.vt.sc) o.f(",\"scale_exp\":%d", a.vt.sc);
   if (a.fi.has_meta && a.fi.meta.unit[0]) { o.raw(",\"unit\":"); o.str(a.fi.meta.unit); }
-  if (a.ta.has_time()) {   // 行ごとの時刻は start_time + (index − start) × period_s
+  if (a.ta.has_time()) {   // row time = start_time + (index - start) x period_s
     o.raw(",\"start_time\":"); o.str(a.ta.at(start));
     o.f(",\"period_s\":%.15g", a.ta.p);
     o.raw(",\"time_rule\":\"time of row = start_time + (index - start) * period_s (restart at time_jump_in_range if present)\"");
     if (a.ta.approx_after(end)) o.f(",\"times_approximate_from_index\":%" PRIu64, a.ta.first_irregular);
-    for (int k = 0; k < a.ta.na; ++k)   // 範囲の途中に時刻の飛びがあれば、行の時刻は単純な start_time + Δ·period にならない
+    for (int k = 0; k < a.ta.na; ++k)   // if a time jump falls inside the range, row times are not simply start_time + delta * period
       if (a.ta.aidx[k] > start && a.ta.aidx[k] < end) {
         o.f(",\"time_jump_in_range\":{\"index\":%" PRIu64 ",\"time\":", a.ta.aidx[k]); o.str(a.ta.at(a.ta.aidx[k])); o.raw("}");
         break;
@@ -1025,7 +1042,7 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
   }
   a.sigma_value = a.fi.sigma0 * ulp_near(NAN, dt);
   o.raw(",\"detector\":");
-  if (a.fi.has_config) {   // zoom では全体平均を読まないので sigma0_approx は出さない
+  if (a.fi.has_config) {   // zoom does not read the overall mean, so sigma0_approx is not output
     o.f("{\"known\":true,\"k\":"); o.num(a.fi.k);
     o.f(",\"adaptive\":%s,\"sigma0_raw\":", a.fi.adaptive ? "true" : "false"); o.num(a.fi.sigma0);
     o.f(",\"M\":%u,\"L\":%u,\"step_rule\":", a.fi.M, a.fi.L); o.num(a.fi.step_rule); o.raw("}");
@@ -1059,21 +1076,21 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
 }
 
 // ------------------------------------------------------------------ decode
-// 値をそのまま書き出す。csv: index[,time],value（値は正確: 小数は格納した桁、float は最短の往復表現）
-// raw: 格納した 4 バイト（i32/f32）。raw-src: 元の型（i16/u16 は 2 バイト、f64 は 8 バイト。元がテキストなら不可）
-// 壊れたブロックは、csv では飛ばして続け（標準エラーに報告）、raw/raw-src ではそこで止める。
+// Writes the values out. csv: index[,time],value (exact: decimals with the stored digits, floats as the shortest round-trip form)
+// raw: the stored 4 bytes (i32/f32). raw-src: the source type (i16/u16 as 2 bytes, f64 as 8 bytes; not for text sources)
+// Corrupt blocks are skipped in csv (reported on stderr); raw/raw-src stop there.
 static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, bool has_range, const std::string& fmt,
                       const std::string& outp, StreamDecoder& sd) {
   FileSrc src; src.f = splog_platform::u8fopen(path, "rb");
-  if (!src.f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 2; }
+  if (!src.f) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), path.c_str()); return 2; }
   std::setvbuf(src.f, g_vbuf[0], _IOFBF, sizeof g_vbuf[0]);
-  if (!sd.open(src.reader())) { std::fprintf(stderr, "corrupt file header (%s)\n", fail_name(sd.fail_reason())); std::fclose(src.f); return 1; }
+  if (!sd.open(src.reader())) { std::fprintf(stderr, TR("corrupt file header (%s)\n", "ファイルヘッダが壊れています（%s）\n"), fail_name(sd.fail_reason())); std::fclose(src.f); return 1; }
   const FileInfo fi = sd.info();
   const VT vt = vt_of(fi);
   TimeAxis ta; ta.init(fi);
   const SrcType srct = fi.has_meta ? fi.meta.src : SrcType::Unknown;
   if (fmt == "raw-src" && (srct == SrcType::Text || srct == SrcType::Unknown)) {
-    std::fprintf(stderr, "raw-src: the source type is %s; use --format csv or raw\n", srct == SrcType::Text ? "text (CSV)" : "unknown (format v1-v3)");
+    std::fprintf(stderr, TR("raw-src: the source type is %s; use --format csv or raw\n", "raw-src: 元の型が %s です。--format csv か raw を使ってください\n"), srct == SrcType::Text ? TR("text (CSV)", "テキスト（CSV）") : TR("unknown (format v1-v3)", "不明（形式 v1〜v3）"));
     std::fclose(src.f); return 2;
   }
   static uint64_t ib[4096];
@@ -1084,7 +1101,7 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
   if (!has_range) { start = 0; count = avail; }
   const uint64_t end = start + count;
   FILE* out = stdout;
-  if (!outp.empty() && outp != "-") { out = splog_platform::u8fopen(outp, "wb"); if (!out) { std::fprintf(stderr, "cannot create %s\n", outp.c_str()); std::fclose(src.f); return 2; } }
+  if (!outp.empty() && outp != "-") { out = splog_platform::u8fopen(outp, "wb"); if (!out) { std::fprintf(stderr, TR("cannot create %s\n", "作れません: %s\n"), outp.c_str()); std::fclose(src.f); return 2; } }
   const bool csv = fmt == "csv";
   std::string line;
   if (csv) {
@@ -1100,13 +1117,13 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
   for (uint64_t b = start / kBlock; b * kBlock < end; ++b) {
     const uint64_t s = std::max<uint64_t>(start, b * kBlock), e = std::min<uint64_t>(end, (b + 1) * kBlock);
     if (s >= avail) {
-      if (ist != Status::Ok) { std::fprintf(stderr, "%s from index %" PRIu64 " (block %" PRIu64 "); the rest is unreadable\n", ist == Status::Truncated ? "truncated" : "corrupt", s, b); rc = 1; }
+      if (ist != Status::Ok) { std::fprintf(stderr, TR("%s from index %" PRIu64 " (block %" PRIu64 "); the rest is unreadable\n", "%s: index %" PRIu64 "（ブロック %" PRIu64 "）から先は読めません\n"), ist == Status::Truncated ? TR("truncated", "切れています") : TR("corrupt", "壊れています"), s, b); rc = 1; }
       break;
     }
     const size_t got = sd.decode_range(s, e - s, val, &idx, nullptr);
     if (got == SIZE_MAX) {
       std::fprintf(stderr, "corrupt block %" PRIu64 " [%" PRIu64 ", %" PRIu64 ") reason=%s%s\n", b, s, e, fail_name(sd.fail_reason()),
-                   csv && fail_is_payload(sd.fail_reason()) ? " (skipped)" : "");
+                   csv && fail_is_payload(sd.fail_reason()) ? TR(" (skipped)", "（飛ばしました）") : "");
       rc = 1;
       if (csv && fail_is_payload(sd.fail_reason())) continue;
       break;
@@ -1134,7 +1151,7 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
       } else if (srct == SrcType::I16 || srct == SrcType::U16) {
         const int32_t v = static_cast<int32_t>(r);
         const bool fits = srct == SrcType::I16 ? (v >= -32768 && v <= 32767) : (v >= 0 && v <= 65535);
-        if (!fits) { std::fprintf(stderr, "value %d at index %" PRIu64 " does not fit the source type\n", v, i); rc = 1; break; }
+        if (!fits) { std::fprintf(stderr, TR("value %d at index %" PRIu64 " does not fit the source type\n", "値 %d（index %" PRIu64 "）は元の型に収まりません\n"), v, i); rc = 1; break; }
         const uint16_t u = static_cast<uint16_t>(v);
         const char two[2] = {static_cast<char>(u & 0xFF), static_cast<char>(u >> 8)};
         buf.append(two, 2);
@@ -1150,9 +1167,9 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
   }
   flush();
   std::fclose(src.f);
-  if (out != stdout && std::fclose(out) != 0) { std::fprintf(stderr, "write failed\n"); return 2; }
+  if (out != stdout && std::fclose(out) != 0) { std::fprintf(stderr, "%s", TR("write failed\n", "書き出しに失敗しました\n")); return 2; }
   if (out == stdout) std::fflush(stdout);
-  std::fprintf(stderr, "decoded %" PRIu64 " points\n", written);
+  std::fprintf(stderr, TR("decoded %" PRIu64 " points\n", "%" PRIu64 " 点を復元しました\n"), written);
   return rc;
 }
 
@@ -1164,18 +1181,20 @@ static void usage() {
                "  splog-cli compare <a> <b> [--strict] [--merge-gap n] [--no-verify-a] [--timing]\n"
                "  splog-cli zoom <file> (--start i --count n | --center i --window w) [--json|--csv] [--timing]\n"
                "  splog-cli decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
-               "exit: 0 ok, 1 file truncated/corrupt (output still written), 2 usage/IO error, 3 compare --strict config mismatch\n");
+               "%s", TR("exit: 0 ok, 1 file truncated/corrupt (output still written), 2 usage/IO error, 3 compare --strict config mismatch\n",
+                       "終了コード: 0 成功、1 ファイルが切れている・壊れている（出力は書く）、2 使い方・入出力の誤り、3 compare --strict で設定が違う\n"));
 }
 
 #ifdef SPLOG_EMBED
-int splog_cli_main(int argc, char** argv) {   // 単体ツール splog の summary / compare / zoom / decode
+int splog_cli_main(int argc, char** argv) {   // summary / compare / zoom / decode of the single tool splog
 #else
 int main(int argc0, char** argv0) {
-  splog_platform::Args ua; splog_platform::utf8_args(argc0, argv0, ua);   // Windows でも引数を UTF-8 で
+  splog_platform::Args ua; splog_platform::utf8_args(argc0, argv0, ua);   // Windows: arguments as UTF-8
+  splog_platform::set_console_utf8();
   int argc = ua.argc; char** argv = ua.argv;
 #endif
-  // 標準出力はバイナリにする。テキストのままだと Windows では改行が CRLF に変わり、
-  // 他の OS と出力が揃わない（decode の csv、zoom --csv、JSON）。raw の書き出しも壊さない
+  // Make stdout binary. In text mode Windows turns line breaks into CRLF and the output would differ from
+  // other OSes (decode csv, zoom --csv, JSON). It also keeps raw output intact
   splog_platform::set_binary_stdout();
   if (argc < 3) { usage(); return 2; }
   std::string cmd = argv[1];
@@ -1189,7 +1208,7 @@ int main(int argc0, char** argv0) {
     auto next = [&]() -> uint64_t {
       if (i + 1 >= argc) { usage(); std::exit(2); }
       char* e; unsigned long long v = std::strtoull(argv[++i], &e, 10);
-      if (*e) { std::fprintf(stderr, "bad number: %s\n", argv[i]); std::exit(2); }
+      if (*e) { std::fprintf(stderr, TR("bad number: %s\n", "数値として読めません: %s\n"), argv[i]); std::exit(2); }
       return v;
     };
     if (a == "--merge-gap") opt.merge_gap = static_cast<uint32_t>(next());
@@ -1210,7 +1229,7 @@ int main(int argc0, char** argv0) {
     else if (a == "--json") csv = false;
     else if (a == "--format") { if (i + 1 >= argc) { usage(); return 2; } dfmt = argv[++i]; }
     else if (a == "--out") { if (i + 1 >= argc) { usage(); return 2; } outp = argv[++i]; }
-    else if (a.size() > 1 && a[0] == '-' && a[1] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
+    else if (a.size() > 1 && a[0] == '-' && a[1] == '-') { std::fprintf(stderr, TR("unknown option %s\n", "知らないオプションです: %s\n"), a.c_str()); usage(); return 2; }
     else pos.push_back(a);
   }
   static uint64_t ws[(256 << 10) / 8];
@@ -1222,23 +1241,23 @@ int main(int argc0, char** argv0) {
   auto t0 = std::chrono::steady_clock::now();
   if (cmd == "summary" && pos.size() == 1) {
     Analysis a;
-    if (!analyze(pos[0], opt, a, sd, 0)) { std::fprintf(stderr, "cannot open %s\n", pos[0].c_str()); return 2; }
+    if (!analyze(pos[0], opt, a, sd, 0)) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), pos[0].c_str()); return 2; }
     summary_json(o, a, opt);
     rc = a.opened && a.st == Status::Ok ? 0 : 1;
   } else if (cmd == "compare" && pos.size() == 2) {
     Analysis A, B;
-    if (!analyze(pos[0], opt, A, sd, 0) || !analyze(pos[1], opt, B, sd, 1)) { std::fprintf(stderr, "cannot open\n"); return 2; }
+    if (!analyze(pos[0], opt, A, sd, 0) || !analyze(pos[1], opt, B, sd, 1)) { std::fprintf(stderr, "%s", TR("cannot open\n", "開けません\n")); return 2; }
     rc = compare_json(o, A, B, opt);
     if (rc == 0 && (A.st != Status::Ok || B.st != Status::Ok)) rc = 1;
   } else if (cmd == "zoom" && pos.size() == 1) {
-    if (has_center) { start = center >= window ? center - window : 0; count = center + window + 1 - start; }   // [c−w, c+w+1)
+    if (has_center) { start = center >= window ? center - window : 0; count = center + window + 1 - start; }   // [c-w, c+w+1)
     else if (!has_start) { usage(); return 2; }
-    if (count == 0 || count > (uint64_t(1) << 26)) { std::fprintf(stderr, "count must be 1..67108864\n"); return 2; }
+    if (count == 0 || count > (uint64_t(1) << 26)) { std::fprintf(stderr, "%s", TR("count must be 1..67108864\n", "count は 1〜67108864 です\n")); return 2; }
     double ms = 0;
     rc = zoom(pos[0], start, count, csv, sd, o, ms);
   } else if (cmd == "decode" && pos.size() == 1) {
     if (dfmt != "csv" && dfmt != "raw" && dfmt != "raw-src") { usage(); return 2; }
-    if (has_start && count == 0) { std::fprintf(stderr, "--count must be >= 1\n"); return 2; }
+    if (has_start && count == 0) { std::fprintf(stderr, "%s", TR("--count must be >= 1\n", "--count は 1 以上です\n")); return 2; }
     return decode_cmd(pos[0], start, count, has_start, dfmt, outp, sd);
   } else { usage(); return 2; }
   double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
