@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x64
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSPLOG_TESTS=OFF -DSPLOG_LEGACY=OFF
+      - run: cmake --build build --config Release --parallel
+      - name: Package
+        shell: bash
+        run: |
+          d=splog-${GITHUB_REF_NAME}-${{ matrix.name }}
+          mkdir "$d"
+          if [ -f build/Release/splog.exe ]; then cp build/Release/splog.exe "$d/"; else cp build/splog "$d/"; fi
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md README.ja.md "$d/"
+          if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$d.zip" "$d" > /dev/null; else tar czf "$d.tar.gz" "$d"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: splog-*.*z*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --draft

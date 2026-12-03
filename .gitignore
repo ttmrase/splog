@@ -1,0 +1,9 @@
+build/
+build-*/
+out/
+*.splg
+!examples/*.splg
+*.tmp
+__pycache__/
+.vscode/
+.idea/

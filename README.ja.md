@@ -1,0 +1,52 @@
+# splog
+
+**異常の索引つき・完全可逆の時系列ログ**
+[English](README.md)
+
+splog は、センサーや計測器、設備監視の数値の時系列を、小さなファイルに保存します。ファイルの中身は 2 つに分かれます。
+
+- **本線（ストリーム A）:** ふつうの点です。差分をとって zstd で圧縮します。
+- **異常の索引（ストリーム B）:** 頑健な検出器が「目立つ」と判断した点と、その位置です。
+
+「どこが普通と違うか」は、本線を展開せずに、索引とブロックヘッダだけを読んで答えられます。値は、NaN・±0・±Inf も含めて、常にビット単位で元に戻ります。検出器が決めるのは、点をどちらに入れるかだけです。値そのものは変えません。
+
+容量は、差分＋バイトシャッフル＋zstd とほぼ同じです（±1% 程度）。0 落ちやレール値のような張り付き値のスパイクは、これより小さくなります。つまり、異常の索引はほぼ容量なしで付きます。
+
+## 入手
+
+Releases から、Windows・Linux・macOS 用の実行ファイルを入手できます。ソースからも作れます。必要なのは CMake 3.16 以上と、C++17 のコンパイラ（GCC、Clang、MSVC）だけです。zstd は同梱しています。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure   # 任意。Python のテストには numpy が必要です
+```
+
+CMake を使わない場合は、`scripts/build_unix.sh`（Linux・macOS）か `scripts\build_win_clang.bat`（Windows の LLVM clang）で作れます。
+
+## 使い方
+
+```sh
+splog encode 温度ログ.csv 温度ログ.splg          # 時刻の列と単位は自動で判定
+splog summary 温度ログ.splg                       # 健全性、異常の統計と位置（JSON）
+splog zoom 温度ログ.splg --center 12345 --window 20
+splog decode 温度ログ.splg --out 戻し.csv          # CSV の文字列と同じ値に戻る
+```
+
+- **値は既定で無損失です。** `23.45` のような小数は「整数 × 10^-d」で持ちます。値が変わる変換は、既定では拒否します（終了コード 3）。対象は float64 から float32 への変換と、int32 に収まらない桁の小数です。`--allow-lossy` を付けたときだけ変換し、変わった点の数と最大の絶対誤差をファイルに記録します。
+- **欠損値**（空欄・NaN・NA）は、既定ではエラーです。`--allow-missing` を付けると NaN として格納します。データの途中の空行も欠損として数え、黙って飛ばしません。
+- **時間軸:** 時刻の列から、開始時刻と周期（間隔の中央値）を求めます。`--start` や `--period 5min|360Hz` で指定もできます。時刻の飛びは、その点の実際の時刻を最大 4 箇所まで記録します。そのため、表示する時刻はずれません。
+- 位置はすべて 0 始まりの index で、区間は半開区間 `[start, end)` です。時間軸があれば、`*_time` と `duration_s` も出します。
+- Windows でも、日本語や空白を含むパスを扱えます。
+
+詳しくは [docs/CLI.md](docs/CLI.md)（JSON の項目）と [docs/FORMAT.md](docs/FORMAT.md)（ファイル形式）を見てください。
+
+## 制限
+
+- 1 ファイルに 1 系列です。
+- 値は int32 か float32 で持ちます。
+- 検出器が拾うのは、局所の水準から外れた点です（スパイク、ステップ、ドロップアウト、張り付き値）。形やリズムだけの変化は見えません（ゆるやかなドリフト、少し早いだけの拍など）。
+
+## ライセンス
+
+MIT です。同梱の zstd は BSD ライセンスです（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。

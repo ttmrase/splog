@@ -1,0 +1,1391 @@
+// splog.hpp — 異常索引付き・完全可逆ログ（C++17 単一ヘッダ、ゼロアロケーション）
+//
+// 入力: int32_t または float（IEEE754 binary32）の時系列。
+// 出力: ブロック（既定 4,096 点）ごとに
+//         Stream A（本線: 1次差分 zigzag → バイトシャッフル → zstd）
+//         Stream B（異常索引: ブロック内間隔 varint ＋ 生の 4 バイト値（シャッフル） → zstd）
+//       をまとめた単一のバイト列。各ブロックのヘッダに A/B の長さがあるので、
+//       A を一切展開せずに B だけを読める。
+//
+// 可逆性: 値は順序保存の整数写像（float は符号で反転、int32 はオフセットバイナリ）で
+//         uint32 にし、残差は mod 2^32 の差。浮動小数演算は「どの点を B に送るか」の判定
+//         にしか使わず、デコーダは B の位置だけを使うので、復元は常にビット単位で厳密
+//         （NaN・±0・±Inf・非正規化数も含む）。判定ロジックを将来変えても過去ログは読める。
+//
+// ゼロアロケーション: Encoder / Decoder はすべて固定長配列を内蔵し、zstd のコンテキストは
+//         呼び出し側が渡す作業領域に ZSTD_initStaticCCtx / ZSTD_initStaticDCtx で置く。
+//         init 以降（init を含む）ヒープ確保は 0 回。
+//
+// 依存: zstd（ZSTD_STATIC_LINKING_ONLY の API を使用）。
+#pragma once
+#ifndef ZSTD_STATIC_LINKING_ONLY
+#define ZSTD_STATIC_LINKING_ONLY
+#endif
+#include <zstd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <utility>
+
+namespace splog {
+
+enum class DType : uint8_t { I32 = 1, F32 = 2 };
+
+constexpr uint32_t kBlock = 4096;          // 1 ブロックの最大点数
+constexpr int kHist = 4;                   // 本線履歴
+constexpr int kM = 3;                      // 最大スパイク長
+constexpr int kL = 3;                      // 復帰確認点数
+constexpr int kWarm = 64;                  // σ0 推定に使う先頭点数
+constexpr int kRing = 8;                   // 先読みリング（M+L=6 点以上、2 の冪）
+constexpr uint32_t kFileHeader = 16;
+constexpr uint32_t kBlockHeaderV1 = 20;    // 版 1（チェックサムなし）
+constexpr uint32_t kBlockHeaderV2 = 32;    // 版 2: + crcA, crcB, crcH
+constexpr uint32_t kBlockHeaderV3 = 64;    // 版 3: + ブロック番号、本線の min/max/mean、ステップ情報
+constexpr uint32_t kFileHeaderV3 = 48;     // 版 3: + エンコーダ設定（k, adaptive, σ0, M, L, ...）
+constexpr uint32_t kFileHeaderV4 = 256;    // 版 4: + 系列の情報（元の型、小数の桁、開始時刻、周期、単位、名前）
+constexpr double kStepRule = 2.0;          // 有意なステップ = 新しい水準が L 点続き、跳びが kStepRule·Δ 以上
+constexpr uint32_t kTrailer = 24;          // 版 2 の終端: magic, ブロック数, 総点数, 連鎖 CRC, 自身の CRC
+constexpr uint32_t kTrailerMagic = 0x454C5053u;   // "SPLE"（ブロックの n ≤ 4096 と衝突しない）
+constexpr uint32_t kMagic = 0x474C5053u;   // "SPLG"
+constexpr uint8_t kVersion = 4;           // 既定で書き出す版（1〜3 も読める・書ける）
+
+// ------------------------------------------------------------------ CRC32C（Castagnoli）
+// ソフトウェア版は slice-by-8（表 8 KiB は constexpr で静的に生成、確保なし）。
+// x86 で SSE4.2、ARMv8 で CRC 拡張が有効なビルドでは専用命令を使う（結果は同一）。
+namespace detail {
+struct Crc32cTable {
+  uint32_t t[8][256];
+  constexpr Crc32cTable() : t{} {
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+      t[0][i] = c;
+    }
+    for (uint32_t i = 0; i < 256; ++i)
+      for (int k = 1; k < 8; ++k) t[k][i] = (t[k - 1][i] >> 8) ^ t[0][t[k - 1][i] & 0xFF];
+  }
+};
+inline constexpr Crc32cTable kCrcTable{};
+}  // namespace detail
+
+inline uint32_t crc32c_sw(uint32_t crc, const uint8_t* p, size_t n) {
+  const auto& T = detail::kCrcTable.t;
+  crc = ~crc;
+  while (n >= 8) {
+    uint32_t lo, hi;
+    std::memcpy(&lo, p, 4); std::memcpy(&hi, p + 4, 4);
+    lo ^= crc;
+    crc = T[7][lo & 0xFF] ^ T[6][(lo >> 8) & 0xFF] ^ T[5][(lo >> 16) & 0xFF] ^ T[4][lo >> 24] ^
+          T[3][hi & 0xFF] ^ T[2][(hi >> 8) & 0xFF] ^ T[1][(hi >> 16) & 0xFF] ^ T[0][hi >> 24];
+    p += 8; n -= 8;
+  }
+  while (n--) crc = (crc >> 8) ^ T[0][(crc ^ *p++) & 0xFF];
+  return ~crc;
+}
+}  // namespace splog
+#if defined(__SSE4_2__)
+#include <nmmintrin.h>
+#elif defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+namespace splog {
+inline uint32_t crc32c(uint32_t crc, const void* data, size_t n) {
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+#if defined(__SSE4_2__) && defined(__x86_64__)
+  uint64_t c = ~crc;
+  while (n >= 8) { uint64_t v; std::memcpy(&v, p, 8); c = _mm_crc32_u64(c, v); p += 8; n -= 8; }
+  uint32_t c32 = static_cast<uint32_t>(c);
+  while (n--) c32 = _mm_crc32_u8(c32, *p++);
+  return ~c32;
+#elif defined(__ARM_FEATURE_CRC32) && defined(__aarch64__)
+  uint32_t c = ~crc;
+  while (n >= 8) { uint64_t v; std::memcpy(&v, p, 8); c = __crc32cd(c, v); p += 8; n -= 8; }
+  while (n--) c = __crc32cb(c, *p++);
+  return ~c;
+#else
+  return crc32c_sw(crc, p, n);
+#endif
+}
+inline const char* crc32c_impl() {
+#if defined(__SSE4_2__) && defined(__x86_64__)
+  return "SSE4.2";
+#elif defined(__ARM_FEATURE_CRC32) && defined(__aarch64__)
+  return "ARMv8 CRC";
+#else
+  return "software slice-by-8";
+#endif
+}
+
+
+// ------------------------------------------------------------------ 値 <-> 整数領域
+inline uint32_t to_dom(uint32_t raw, DType t) {
+  if (t == DType::F32) return (raw & 0x80000000u) ? ~raw : (raw | 0x80000000u);
+  return raw ^ 0x80000000u;                       // int32 のオフセットバイナリ
+}
+inline uint32_t from_dom(uint32_t d, DType t) {
+  if (t == DType::F32) return (d & 0x80000000u) ? (d & 0x7FFFFFFFu) : ~d;
+  return d ^ 0x80000000u;
+}
+inline uint32_t zigzag(uint32_t diff) {            // diff は mod 2^32 の差
+  int32_t s = static_cast<int32_t>(diff);
+  return (static_cast<uint32_t>(s) << 1) ^ static_cast<uint32_t>(s >> 31);
+}
+inline uint32_t unzigzag(uint32_t z) { return (z >> 1) ^ (0u - (z & 1u)); }
+
+inline void put_u32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }   // リトルエンディアン前提
+inline uint32_t get_u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+
+inline void shuffle4(const uint32_t* src, uint32_t n, uint8_t* dst) {
+  const uint8_t* s = reinterpret_cast<const uint8_t*>(src);
+  for (uint32_t i = 0; i < n; ++i) {
+    dst[i] = s[4 * i]; dst[n + i] = s[4 * i + 1]; dst[2 * n + i] = s[4 * i + 2]; dst[3 * n + i] = s[4 * i + 3];
+  }
+}
+inline void unshuffle4(const uint8_t* src, uint32_t n, uint32_t* dst) {
+  uint8_t* d = reinterpret_cast<uint8_t*>(dst);
+  for (uint32_t i = 0; i < n; ++i) {
+    d[4 * i] = src[i]; d[4 * i + 1] = src[n + i]; d[4 * i + 2] = src[2 * n + i]; d[4 * i + 3] = src[3 * n + i];
+  }
+}
+
+// ------------------------------------------------------------------ 形式の共通部（両デコーダで共有）
+inline double raw_value(uint32_t raw, DType t) {     // 生の 4 バイト → 数値（比較・統計用）
+  if (t == DType::F32) { float f; std::memcpy(&f, &raw, 4); return static_cast<double>(f); }
+  return static_cast<double>(static_cast<int32_t>(raw));
+}
+
+// 系列の情報（版 4）。値の意味と時間軸を記録する。圧縮・分離そのものには使わない。
+//   src        … 元データの型。I16/U16 は I32 に、F64 は F32 に入れる（F64 は値が変わるなら lossy）
+//   scale_exp  … 実際の値 = 格納した整数 × 10^scale_exp（10 進の小数を整数で無損失に持つとき負）
+//   lossy      … 格納値が元の値と一致しない点がある（lossy_count 点、最大の絶対誤差 max_abs_error）
+//   時刻       … i 番目の点の時刻 = start_unix_ns + i·period_s。irregular_count は間隔が周期から
+//                1% 以上ずれた箇所の数。最初の 4 箇所は「錨」（その点の実際の時刻）を持ち、その後ろは
+//                錨 + (i − 錨の index)·period_s で正確に戻る。5 箇所目（first_irregular）から先は近似。
+//                tz_offset_min は表示用の時差
+enum class SrcType : uint8_t { Unknown = 0, I32 = 1, F32 = 2, I16 = 3, U16 = 4, F64 = 5, Text = 6 };
+struct SeriesMeta {
+  SrcType src = SrcType::Unknown;
+  int8_t scale_exp = 0;
+  bool lossy = false, has_start = false, has_period = false, tz_naive = false;
+  int16_t tz_offset_min = 0;
+  uint32_t lossy_count = 0, irregular_count = 0;
+  uint64_t first_irregular = 0;   // 錨で表せなかった最初のずれの後ろの点（irregular_count > n_anchors のとき。ここから先の時刻は近似）
+  static constexpr int kAnchors = 4;
+  uint8_t n_anchors = 0;
+  uint64_t anchor_index[kAnchors] = {};
+  int64_t anchor_ns[kAnchors] = {};
+  double period_s = 0, max_abs_error = 0;
+  int64_t start_unix_ns = 0;
+  char unit[24] = {};   // UTF-8、NUL 終端（最大 23 B）
+  char name[64] = {};   // UTF-8、NUL 終端（最大 63 B）
+};
+
+// ファイルの情報（版 3 以降はエンコーダ設定も持つ。版 1/2 では設定は不明＝has_config=false。
+// 版 4 は系列の情報も持つ＝has_meta）
+struct FileInfo {
+  int version = 0;
+  DType dtype = DType::I32;
+  uint32_t header_len = 0;
+  bool has_config = false;
+  bool adaptive = false, separate = true, sigma0_given = false;
+  uint8_t M = 0, L = 0, hist = 0, warm = 0;
+  int level = 0;
+  double k = 0, sigma0 = 0, step_rule = 0;
+  bool has_meta = false;
+  SeriesMeta meta{};
+};
+// 先頭 16 B を見て、ファイルヘッダ全体の長さを返す（0 なら不正）
+inline uint32_t file_header_len(const uint8_t* h) {
+  if (get_u32(h) != kMagic) return 0;
+  if (h[4] == 1 || h[4] == 2) return kFileHeader;
+  if (h[4] == 3) return kFileHeaderV3;
+  if (h[4] == 4) return kFileHeaderV4;
+  return 0;
+}
+// ファイルヘッダ全体（file_header_len バイト）を検査して読む
+inline bool parse_file_header(const uint8_t* h, FileInfo& fi) {
+  fi = FileInfo{};
+  fi.header_len = file_header_len(h);
+  if (!fi.header_len) return false;
+  fi.version = h[4];
+  if (h[5] != 1 && h[5] != 2) return false;
+  fi.dtype = static_cast<DType>(h[5]);
+  if (get_u32(h + 8) != kBlock) return false;
+  if (fi.version == 2 && get_u32(h + 12) != crc32c(0, h, 12)) return false;
+  if (fi.version == 3 && get_u32(h + 44) != crc32c(0, h, 44)) return false;
+  if (fi.version == 4 && get_u32(h + 252) != crc32c(0, h, 252)) return false;
+  if (fi.version >= 3) {
+    fi.has_config = true;
+    fi.adaptive = h[6] & 1; fi.separate = (h[6] >> 1) & 1; fi.sigma0_given = (h[6] >> 2) & 1;
+    fi.M = h[7]; fi.L = h[12]; fi.hist = h[13]; fi.warm = h[14];
+    fi.level = static_cast<int8_t>(h[15]);
+    std::memcpy(&fi.k, h + 16, 8); std::memcpy(&fi.sigma0, h + 24, 8); std::memcpy(&fi.step_rule, h + 32, 8);
+  }
+  if (fi.version == 4) {
+    SeriesMeta& m = fi.meta;
+    fi.has_meta = true;
+    std::memcpy(&m.period_s, h + 48, 8); std::memcpy(&m.start_unix_ns, h + 56, 8);
+    if (h[64] > 6) return false;
+    m.src = static_cast<SrcType>(h[64]);
+    m.scale_exp = static_cast<int8_t>(h[65]);
+    m.lossy = h[66] & 1; m.has_start = (h[66] >> 1) & 1; m.has_period = (h[66] >> 2) & 1; m.tz_naive = (h[66] >> 3) & 1;
+    m.lossy_count = get_u32(h + 68); m.irregular_count = get_u32(h + 72);
+    std::memcpy(&m.tz_offset_min, h + 76, 2);
+    std::memcpy(&m.max_abs_error, h + 80, 8);
+    std::memcpy(m.unit, h + 88, 24); m.unit[23] = 0;
+    std::memcpy(m.name, h + 112, 64); m.name[63] = 0;
+    std::memcpy(&m.first_irregular, h + 176, 8);
+    m.n_anchors = h[67];
+    if (m.n_anchors > SeriesMeta::kAnchors) return false;
+    for (int k = 0; k < SeriesMeta::kAnchors; ++k) { std::memcpy(&m.anchor_index[k], h + 184 + 16 * k, 8); std::memcpy(&m.anchor_ns[k], h + 192 + 16 * k, 8); }
+  }
+  return true;
+}
+// 系列の情報を版 4 のファイルヘッダ（256 B）の 48〜251 に書く（CRC は呼び出し側）
+inline void put_series_meta(uint8_t* h, const SeriesMeta& m) {
+  std::memcpy(h + 48, &m.period_s, 8); std::memcpy(h + 56, &m.start_unix_ns, 8);
+  h[64] = static_cast<uint8_t>(m.src);
+  h[65] = static_cast<uint8_t>(m.scale_exp);
+  h[66] = static_cast<uint8_t>((m.lossy ? 1 : 0) | (m.has_start ? 2 : 0) | (m.has_period ? 4 : 0) | (m.tz_naive ? 8 : 0));
+  put_u32(h + 68, m.lossy_count); put_u32(h + 72, m.irregular_count);
+  std::memcpy(h + 76, &m.tz_offset_min, 2);
+  std::memcpy(h + 80, &m.max_abs_error, 8);
+  std::memcpy(h + 88, m.unit, 23);
+  std::memcpy(h + 112, m.name, 63);
+  std::memcpy(h + 176, &m.first_irregular, 8);
+  h[67] = m.n_anchors;
+  for (int k = 0; k < SeriesMeta::kAnchors; ++k) { std::memcpy(h + 184 + 16 * k, &m.anchor_index[k], 8); std::memcpy(h + 192 + 16 * k, &m.anchor_ns[k], 8); }
+}
+inline uint32_t block_header_len(int ver) { return ver == 1 ? kBlockHeaderV1 : ver == 2 ? kBlockHeaderV2 : kBlockHeaderV3; }   // 版 4 のブロックは版 3 と同じ
+
+// ブロックヘッダの中身。版 3 では本線（A）の統計とステップ情報も入る（has_stats）。
+//   min_raw / max_raw … 本線の最小・最大（生の 4 バイト。float は IEEE の全順序で比較、NaN は端に来る）
+//   mean             … 本線の平均（double。本線が 0 点なら NaN）
+//   nsteps           … 有意なステップの数。step_pos はそのうち跳びが最大のもののブロック内位置（なければ 0xFFFF）、
+//                      step_delta はその跳び（値の単位）
+// B を含めた全体の min/max は、B の値（scan で得られる）と合わせれば出せる。
+struct BlockHdr {
+  uint32_t n = 0, nb = 0, la = 0, lb = 0, flags = 0, crcA = 0, crcB = 0, crcH = 0;
+  bool has_stats = false;
+  uint32_t seq = 0, min_raw = 0, max_raw = 0, nsteps = 0, step_pos = 0xFFFF;
+  double mean = 0;
+  float step_delta = 0;
+};
+// ブロックヘッダ（block_header_len(ver) バイト）を検査して読む。false は破損。
+inline bool parse_block_header(const uint8_t* h, int ver, BlockHdr& b) {
+  b = BlockHdr{};
+  b.n = get_u32(h); b.nb = get_u32(h + 4); b.la = get_u32(h + 8); b.lb = get_u32(h + 12); b.flags = get_u32(h + 16);
+  if (ver >= 2) {
+    const uint32_t hl = block_header_len(ver);
+    b.crcH = get_u32(h + hl - 4);
+    if (b.crcH != crc32c(0, h, hl - 4)) return false;
+    b.crcA = get_u32(h + 20); b.crcB = get_u32(h + 24);
+  }
+  if (ver >= 3) {
+    b.has_stats = true;
+    b.seq = get_u32(h + 28); b.min_raw = get_u32(h + 32); b.max_raw = get_u32(h + 36);
+    std::memcpy(&b.mean, h + 40, 8);
+    b.nsteps = static_cast<uint32_t>(h[48] | (h[49] << 8));
+    b.step_pos = static_cast<uint32_t>(h[50] | (h[51] << 8));
+    std::memcpy(&b.step_delta, h + 52, 4);
+  }
+  return !(b.n == 0 || b.n > kBlock || b.nb > b.n || b.flags > 3);
+}
+
+// ------------------------------------------------------------------ 分離器
+// Sink が step(index, raw, ref_raw) を持っていれば、有意なステップのたびに呼ぶ（なくてもよい）。
+template <class S, class = void> struct has_step_hook : std::false_type {};
+template <class S>
+struct has_step_hook<S, std::void_t<decltype(std::declval<S&>().step(uint64_t(), uint32_t(), uint32_t()))>> : std::true_type {};
+
+struct SepConfig {
+  DType dtype = DType::I32;
+  bool adaptive = false;   // false: Δ = k·σ0（センサー向け既定） / true: Δ = k·EWMA（スペクトル・ポアソン雑音向け）
+  double k = 8.0;
+  double sigma0 = 0.0;     // >0 なら推定を省略（先頭 64 点の待ちが無くなる）
+};
+
+// 1パス・固定先読みの分離器。Sink は a(index, raw) と b(index, raw) を持つ。
+// 呼ばれる順序は index の昇順で、各 index ちょうど 1 回。
+// 状態は固定長（約 0.4 KB、うち 256 B は σ0 推定用の先頭 64 点。sigma0 指定時は不要）。
+template <class Sink>
+class Separator {
+ public:
+  void init(const SepConfig& c) {
+    cfg_ = c;
+    nwarm_ = 0; nin_ = 0; i_ = 0; nstep_ = 0; nsig_ = 0;
+    warmed_ = c.sigma0 > 0;
+    sigma0_ = warmed_ ? c.sigma0 : 1.0;
+    ewma_ = sigma0_ * 0.8;
+    dfixed_ = cfg_.k * sigma0_;
+  }
+  void push(uint32_t raw, Sink& s) {
+    if (!warmed_) {
+      warm_[nwarm_++] = raw;
+      if (nwarm_ == kWarm) start(s);
+      return;
+    }
+    feed(raw, s);
+  }
+  void finish(Sink& s) {
+    if (!warmed_) start(s);
+    while (i_ < nin_) decide(s);
+  }
+  double sigma0() const { return sigma0_; }
+  uint64_t steps() const { return nstep_; }              // 履歴リセットの回数（小さな未検出スパイクでも起きる）
+  uint64_t significant_steps() const { return nsig_; }   // 有意なステップの回数
+
+ private:
+  void start(Sink& s) {
+    // 先頭点の 2 次差分の MAD から σ0（Python 版と同じ式・同じ演算順）
+    int nd = static_cast<int>(nwarm_) - 2;
+    if (nd > 0) {
+      double d2[kWarm], ad[kWarm];
+      for (int j = 0; j < nd; ++j) {
+        double a = dom(warm_[j]), b = dom(warm_[j + 1]), c = dom(warm_[j + 2]);
+        d2[j] = (c - b) - (b - a);
+      }
+      double med = median(d2, nd);
+      for (int j = 0; j < nd; ++j) ad[j] = std::fabs(d2[j] - med);
+      double mad = median(ad, nd);
+      double s0 = 1.4826 * mad / std::sqrt(6.0);
+      sigma0_ = s0 > 1.0 ? s0 : 1.0;
+    } else {
+      sigma0_ = 1.0;
+    }
+    ewma_ = sigma0_ * 0.8;
+    dfixed_ = cfg_.k * sigma0_;
+    warmed_ = true;
+    for (uint32_t j = 0; j < nwarm_; ++j) feed(warm_[j], s);
+  }
+  static double median(double* a, int n) {
+    std::sort(a, a + n);
+    return (n & 1) ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]);
+  }
+  double dom(uint32_t raw) const { return static_cast<double>(to_dom(raw, cfg_.dtype)); }
+  int64_t domi(uint32_t raw) const { return static_cast<int64_t>(to_dom(raw, cfg_.dtype)); }
+  uint32_t at(uint64_t j) const { return ring_[j & (kRing - 1)]; }
+
+  void feed(uint32_t raw, Sink& s) {
+    ring_[nin_ & (kRing - 1)] = raw;
+    ++nin_;
+    while (nin_ - i_ >= static_cast<uint64_t>(kM + kL)) {
+      if (i_ != 0 && fast_accept(s)) continue;
+      decide(s);
+    }
+  }
+  // よくある「本線にそのまま乗る」場合だけをインラインで処理する（判定は decide と同一）
+  inline bool fast_accept(Sink& s) {
+    const uint32_t raw = at(i_);
+    const int64_t v = domi(raw);
+    const int64_t gap = static_cast<int64_t>(i_) - i1_;
+    const double p = v1d_ + static_cast<double>(gap) * slope_;
+    const double r = std::fabs(static_cast<double>(v) - p);
+    const double D = dcur();
+    if (!(r <= (gap == 1 ? D : tol(D, gap)))) return false;   // tol(D,1) == D（D*1.0）
+    hpush(static_cast<int64_t>(i_), v);
+    if (cfg_.adaptive) ewma_ += (1.0 / 64) * (std::min(r, 4 * D) - ewma_);
+    s.a(i_, raw);
+    ++i_;
+    return true;
+  }
+  double dcur() const { return cfg_.adaptive ? cfg_.k * (ewma_ / 0.8) : dfixed_; }
+  // 本線履歴は 4 点のリング。外挿に使うのは最古 (i0,v0) と最新 (i1,v1) だけなので、
+  // 履歴が変わったときに傾きを 1 回だけ計算してキャッシュする（Python 版と同じ演算・同じ丸め）。
+  void hrecalc() {
+    int64_t i0 = hidx_[hpos_], v0 = hval_[hpos_];
+    int last = (hpos_ + kHist - 1) & (kHist - 1);
+    i1_ = hidx_[last];
+    int64_t v1 = hval_[last];
+    slope_ = (i1_ != i0) ? static_cast<double>(v1 - v0) / static_cast<double>(i1_ - i0) : 0.0;
+    v1d_ = static_cast<double>(v1);
+  }
+  void hpush(int64_t j, int64_t v) {
+    hidx_[hpos_] = j; hval_[hpos_] = v;
+    hpos_ = (hpos_ + 1) & (kHist - 1);
+    hrecalc();
+  }
+  void hreset(int64_t j, int64_t v) {
+    for (int t = 0; t < kHist; ++t) { hidx_[t] = j; hval_[t] = v; }
+    hpos_ = 0;
+    i1_ = j; slope_ = 0.0; v1d_ = static_cast<double>(v);
+  }
+  // 位置 j の外挿値と経過点数（スパイクで飛んだ分も含む）
+  double pred(int64_t j, int64_t& gap) const {
+    gap = j - i1_;
+    return v1d_ + static_cast<double>(j - i1_) * slope_;
+  }
+  static double tol(double D, int64_t gap) { return D * (1.0 + 0.25 * static_cast<double>(gap - 1)); }
+
+  // i_ の点を確定させる。非終端では i_..i_+5 がリングにある。終端では nin_ が総点数。
+  void decide(Sink& s) {
+    const int64_t i = static_cast<int64_t>(i_);
+    const uint32_t raw = at(i_);
+    const int64_t v = domi(raw);
+    if (i == 0) {                                    // 先頭点は無条件で本線
+      hreset(0, v);
+      hpush(0, v);
+      if (cfg_.adaptive) ewma_ += (1.0 / 64) * (0.0 - ewma_);
+      s.a(i_, raw);
+      ++i_;
+      return;
+    }
+    const double D = dcur();
+    int64_t gap;
+    double p = pred(i, gap);
+    double r = std::fabs(static_cast<double>(v) - p);
+    if (r <= tol(D, gap)) {
+      hpush(i, v);
+      if (cfg_.adaptive) ewma_ += (1.0 / 64) * (std::min(r, 4 * D) - ewma_);
+      s.a(i_, raw);
+      ++i_;
+      return;
+    }
+    int spike = 0;
+    for (int m = 1; m <= kM; ++m) {
+      if (static_cast<uint64_t>(i + m + kL - 1) >= nin_) break;   // 先読みが終端を超える
+      bool ok = true;
+      for (int t = 0; t < kL; ++t) {
+        int64_t j = i + m + t, g;
+        double pj = pred(j, g);
+        if (std::fabs(static_cast<double>(domi(at(j))) - pj) > tol(D, g)) { ok = false; break; }
+      }
+      if (ok) { spike = m; break; }
+    }
+    if (spike) {
+      for (int t = 0; t < spike; ++t) s.b(i_ + t, at(i_ + t));
+      for (int t = 0; t < kL; ++t) {                 // 復帰を確認した L 点はそのまま本線へ
+        uint64_t j = i_ + spike + t;
+        hpush(static_cast<int64_t>(j), domi(at(j)));
+        s.a(j, at(j));
+      }
+      i_ += spike + kL;
+    } else {                                         // ステップ: 追従して履歴をリセット
+      // 有意なステップの判定（B の判定には影響しない。統計とサマリ用）:
+      //   新しい水準が続く L 点で保たれ（傾き 0 の外挿で許容幅内）、かつ跳びが kStepRule·Δ 以上
+      double mh = 0;
+      for (int t = 0; t < kHist; ++t) mh += static_cast<double>(hval_[t]);
+      mh /= kHist;
+      bool sig = std::fabs(static_cast<double>(v) - mh) >= kStepRule * D;
+      for (int t = 1; t <= kL && sig; ++t) {
+        if (static_cast<uint64_t>(i + t) >= nin_) { sig = false; break; }
+        if (std::fabs(static_cast<double>(domi(at(i + t))) - static_cast<double>(v)) > tol(D, t)) sig = false;
+      }
+      if (sig) {
+        ++nsig_;
+        if constexpr (has_step_hook<Sink>::value) {
+          uint32_t ref = from_dom(static_cast<uint32_t>(static_cast<int64_t>(std::llround(mh))), cfg_.dtype);
+          s.step(i_, raw, ref);
+        }
+      }
+      hreset(i, v);
+      ++nstep_;
+      s.a(i_, raw);
+      ++i_;
+    }
+  }
+
+  SepConfig cfg_{};
+  uint32_t warm_[kWarm]{};
+  uint32_t nwarm_ = 0;
+  bool warmed_ = false;
+  uint32_t ring_[kRing]{};
+  uint64_t nin_ = 0, i_ = 0, nstep_ = 0, nsig_ = 0;
+  int64_t hidx_[kHist]{}, hval_[kHist]{};
+  int hpos_ = 0;
+  int64_t i1_ = 0;
+  double slope_ = 0.0, v1d_ = 0.0;
+  double sigma0_ = 1.0, ewma_ = 0.8, dfixed_ = 8.0;
+};
+
+// ------------------------------------------------------------------ 出力先
+// write(user, p, n) が false を返したらエラー。ブロックごとに数回呼ばれる。
+struct Writer {
+  bool (*write)(void* user, const void* p, size_t n) = nullptr;
+  void* user = nullptr;
+};
+
+// ------------------------------------------------------------------ エンコーダ
+struct EncConfig {
+  SepConfig sep{};
+  bool separate = true;  // false にすると全点を A に入れる（ベースライン d1+shuffle+zstd と同じ）
+  int level = 3;
+  bool checksum = true;  // false: 版 1（チェックサムなし。比較・互換用）
+  int version = 4;       // checksum=true のときの版: 4（既定。3 ＋系列の情報）、3（統計・設定入り）、2
+  SeriesMeta meta{};     // 版 4 のヘッダに書く系列の情報
+};
+
+// ファイルヘッダ（16 B）: "SPLG", 版, 型, 予約×2, ブロック点数, [版 2] crc32c(先頭 12 B)
+// ブロックヘッダ（版 1: 20 B / 版 2: 32 B）:
+//   n, nB, lenA, lenB, flags(bit0: A 非圧縮, bit1: B 非圧縮)
+//   [版 2] crcA = crc32c(A の圧縮バイト), crcB = crc32c(B の圧縮バイト), crcH = crc32c(ヘッダ先頭 28 B)
+// 終端トレーラ（版 2、24 B）: "SPLE", ブロック数, 総点数(u64), 連鎖 CRC(全ブロックの crcH を順に), crc32c(先頭 20 B)
+// B の平文: varint(ブロック内間隔) × nB ‖ 生値 4B × nB をバイトシャッフル
+class Encoder {
+ public:
+  static constexpr size_t kMaxA = kBlock * 4;
+  static constexpr size_t kMaxB = kBlock * 2 + kBlock * 4;   // 間隔は 4095 以下なので varint 2 B 以下
+  static constexpr size_t kCapA = ZSTD_COMPRESSBOUND(kMaxA);
+  static constexpr size_t kCapB = ZSTD_COMPRESSBOUND(kMaxB);
+
+  // zstd の作業領域（呼び出し側が確保して init に渡す）
+  // 圧縮パラメータは「16 KiB 以下の入力」向けの段（windowLog 14）に固定する。
+  // B の平文は最悪 24 KiB になりうるが、窓が 16 KiB になるだけで正しく圧縮できる。
+  // これで level 3 の作業領域が 542 KB → 284 KB に縮む。
+  static ZSTD_parameters zparams(int level) { return ZSTD_getParams(level, kMaxA, 0); }
+  static size_t zstd_workspace_size(int level) {
+    return ZSTD_estimateCCtxSize_usingCParams(zparams(level).cParams);
+  }
+  // Encoder オブジェクト自体の大きさ（固定長バッファを含む）
+  static constexpr size_t object_size();
+
+  bool init(const EncConfig& c, void* zstd_ws, size_t ws_size, Writer w) {
+    cfg_ = c; w_ = w; err_ = false;
+    sink_.enc = this;
+    sep_.init(c.sep);
+    zp_ = zparams(c.level);
+    cctx_ = ZSTD_initStaticCCtx(zstd_ws, ws_size);
+    if (!cctx_ || ws_size < zstd_workspace_size(c.level)) return false;
+    {
+      const ZSTD_compressionParameters& cp = zp_.cParams;
+      const std::pair<ZSTD_cParameter, int> ps[] = {
+          {ZSTD_c_windowLog, static_cast<int>(cp.windowLog)}, {ZSTD_c_hashLog, static_cast<int>(cp.hashLog)},
+          {ZSTD_c_chainLog, static_cast<int>(cp.chainLog)},   {ZSTD_c_searchLog, static_cast<int>(cp.searchLog)},
+          {ZSTD_c_minMatch, static_cast<int>(cp.minMatch)},   {ZSTD_c_targetLength, static_cast<int>(cp.targetLength)},
+          {ZSTD_c_strategy, static_cast<int>(cp.strategy)},   {ZSTD_c_contentSizeFlag, 1},
+          {ZSTD_c_checksumFlag, 0}};
+      for (const auto& kv : ps)
+        if (ZSTD_isError(ZSTD_CCtx_setParameter(cctx_, kv.first, kv.second))) return false;
+    }
+    reset_block();
+    total_ = 0; total_in_ = 0; nb_total_ = 0; bytes_ = 0; nblocks_ = 0; chain_ = 0;
+    ver_ = !c.checksum ? 1 : (c.version == 2 ? 2 : c.version == 3 ? 3 : 4);
+    hdr_written_ = false;
+    // 版 3 のファイルヘッダには実際に使った σ0 を書くので、最初のブロックを書く直前まで遅らせる
+    // （σ0 の推定は先頭 64 点で終わり、最初のブロックは 4,096 点で出るので、ヘッダの遅れは実質ない）。
+    return ver_ >= 3 ? true : write_file_header();
+  }
+  bool push(const void* samples, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(samples);
+    for (size_t i = 0; i < n && !err_; ++i) {
+      uint32_t raw; std::memcpy(&raw, p + 4 * i, 4);
+      if (cfg_.separate) sep_.push(raw, sink_); else sink_.a(total_in_, raw);
+      ++total_in_;
+    }
+    return !err_;
+  }
+  bool finish() {
+    if (cfg_.separate) sep_.finish(sink_);
+    if (cnt_ > 0) flush();
+    if (!hdr_written_ && !err_) write_file_header();
+    if (ver_ >= 2 && !err_) {
+      uint8_t t[kTrailer];
+      put_u32(t, kTrailerMagic);
+      put_u32(t + 4, nblocks_);
+      uint64_t tot = total_;
+      std::memcpy(t + 8, &tot, 8);
+      put_u32(t + 16, chain_);
+      put_u32(t + 20, crc32c(0, t, 20));
+      out(t, sizeof t);
+    }
+    return !err_;
+  }
+  uint64_t anomalies() const { return nb_total_; }
+  uint64_t significant_steps() const { return sep_.significant_steps(); }
+  uint64_t bytes_written() const { return bytes_; }
+  double sigma0() const { return sep_.sigma0(); }
+
+ private:
+  struct BlockSink {
+    Encoder* enc;
+    void a(uint64_t idx, uint32_t raw) { enc->emit_a(idx, raw); }
+    void b(uint64_t idx, uint32_t raw) { enc->emit_b(idx, raw); }
+    void step(uint64_t, uint32_t raw, uint32_t ref) { enc->emit_step(raw, ref); }
+  };
+  friend struct BlockSink;
+
+  bool out(const void* p, size_t n) {
+    if (!w_.write || !w_.write(w_.user, p, n)) { err_ = true; return false; }
+    bytes_ += n;
+    return true;
+  }
+  bool write_file_header() {
+    hdr_written_ = true;
+    uint8_t h[kFileHeaderV4] = {};
+    put_u32(h, kMagic);
+    h[4] = static_cast<uint8_t>(ver_);
+    h[5] = static_cast<uint8_t>(cfg_.sep.dtype);
+    put_u32(h + 8, kBlock);
+    if (ver_ == 2) put_u32(h + 12, crc32c(0, h, 12));
+    if (ver_ < 3) return out(h, kFileHeader);
+    h[6] = static_cast<uint8_t>((cfg_.sep.adaptive ? 1 : 0) | (cfg_.separate ? 2 : 0) | (cfg_.sep.sigma0 > 0 ? 4 : 0));
+    h[7] = kM; h[12] = kL; h[13] = kHist; h[14] = kWarm;
+    h[15] = static_cast<uint8_t>(static_cast<int8_t>(cfg_.level));
+    double k = cfg_.sep.k, s0 = cfg_.separate ? sep_.sigma0() : 0.0, rule = kStepRule;
+    std::memcpy(h + 16, &k, 8); std::memcpy(h + 24, &s0, 8); std::memcpy(h + 32, &rule, 8);
+    if (ver_ == 3) {
+      put_u32(h + 44, crc32c(0, h, 44));
+      return out(h, kFileHeaderV3);
+    }
+    put_series_meta(h, cfg_.meta);
+    put_u32(h + 252, crc32c(0, h, 252));
+    return out(h, kFileHeaderV4);
+  }
+  void reset_block() {
+    cnt_ = 0; na_ = 0; nb_ = 0; ngap_ = 0; prev_ = 0; lastb_ = -1;
+    mind_ = 0xFFFFFFFFu; maxd_ = 0; sum_ = 0; nstepb_ = 0; steppos_ = 0xFFFF; stepdelta_ = 0;
+  }
+  void emit_step(uint32_t raw, uint32_t ref) {
+    double d = raw_value(raw, cfg_.sep.dtype) - raw_value(ref, cfg_.sep.dtype);
+    ++nstepb_;
+    if (steppos_ == 0xFFFF || std::fabs(d) > std::fabs(stepdelta_)) { steppos_ = cnt_; stepdelta_ = d; }
+  }
+  void emit_a(uint64_t, uint32_t raw) {
+    uint32_t d = to_dom(raw, cfg_.sep.dtype);
+    resid_[na_++] = zigzag(d - prev_);
+    prev_ = d;
+    if (ver_ >= 3) {
+      if (d < mind_) mind_ = d;
+      if (d > maxd_) maxd_ = d;
+      sum_ += raw_value(raw, cfg_.sep.dtype);
+    }
+    if (++cnt_ == kBlock) flush();
+  }
+  void emit_b(uint64_t, uint32_t raw) {
+    uint32_t gap = static_cast<uint32_t>(static_cast<int32_t>(cnt_) - lastb_ - 1);
+    lastb_ = static_cast<int32_t>(cnt_);
+    do {                                         // varint
+      uint8_t byte = gap & 0x7F; gap >>= 7;
+      gaps_[ngap_++] = byte | (gap ? 0x80 : 0);
+    } while (gap);
+    bval_[nb_++] = raw;
+    ++nb_total_;
+    if (++cnt_ == kBlock) flush();
+  }
+  // 圧縮して小さくならなければ平文で置く
+  size_t pack(const uint8_t* src, size_t n, uint8_t* dst, size_t cap, bool& stored) {
+    stored = true;
+    if (n == 0) return 0;
+    size_t z = ZSTD_compress2(cctx_, dst, cap, src, n);
+    if (ZSTD_isError(z)) { err_ = true; return 0; }
+    if (z < n) { stored = false; return z; }
+    std::memcpy(dst, src, n);
+    return n;
+  }
+  void flush() {
+    if (err_) return;
+    if (!hdr_written_ && !write_file_header()) return;
+    shuffle4(resid_, na_, plain_);
+    bool sa, sb;
+    size_t la = pack(plain_, static_cast<size_t>(na_) * 4, outA_, kCapA, sa);
+    std::memcpy(plain_, gaps_, ngap_);
+    shuffle4(bval_, nb_, plain_ + ngap_);
+    size_t lb = pack(plain_, ngap_ + static_cast<size_t>(nb_) * 4, outB_, kCapB, sb);
+    if (err_) return;
+    uint8_t h[kBlockHeaderV3] = {};
+    put_u32(h, cnt_); put_u32(h + 4, nb_);
+    put_u32(h + 8, static_cast<uint32_t>(la)); put_u32(h + 12, static_cast<uint32_t>(lb));
+    put_u32(h + 16, (sa ? 1u : 0u) | (sb ? 2u : 0u));
+    const size_t hl = block_header_len(ver_);
+    if (ver_ >= 2) {
+      put_u32(h + 20, crc32c(0, outA_, la));
+      put_u32(h + 24, crc32c(0, outB_, lb));
+    }
+    if (ver_ >= 3) {
+      put_u32(h + 28, nblocks_);
+      put_u32(h + 32, na_ ? from_dom(mind_, cfg_.sep.dtype) : 0u);
+      put_u32(h + 36, na_ ? from_dom(maxd_, cfg_.sep.dtype) : 0u);
+      double mean = na_ ? sum_ / na_ : std::nan("");
+      std::memcpy(h + 40, &mean, 8);
+      uint32_t ns = nstepb_ > 0xFFFF ? 0xFFFF : nstepb_;
+      h[48] = static_cast<uint8_t>(ns); h[49] = static_cast<uint8_t>(ns >> 8);
+      h[50] = static_cast<uint8_t>(steppos_); h[51] = static_cast<uint8_t>(steppos_ >> 8);
+      float sd = static_cast<float>(stepdelta_);
+      std::memcpy(h + 52, &sd, 4);
+    }
+    if (ver_ >= 2) {
+      put_u32(h + hl - 4, crc32c(0, h, hl - 4));
+      chain_ = crc32c(chain_, h + hl - 4, 4);
+    }
+    out(h, hl) && out(outA_, la) && out(outB_, lb);
+    total_ += cnt_;
+    ++nblocks_;
+    reset_block();
+  }
+
+  EncConfig cfg_{};
+  Writer w_{};
+  bool err_ = false;
+  ZSTD_CCtx* cctx_ = nullptr;
+  ZSTD_parameters zp_{};
+  Separator<BlockSink> sep_{};
+  BlockSink sink_{nullptr};
+  uint64_t total_ = 0, total_in_ = 0, nb_total_ = 0, bytes_ = 0;
+  uint32_t nblocks_ = 0, chain_ = 0;
+  int ver_ = 3;
+  bool hdr_written_ = false;
+  uint32_t mind_ = 0xFFFFFFFFu, maxd_ = 0, nstepb_ = 0, steppos_ = 0xFFFF;   // 版 3 のブロック統計
+  double sum_ = 0, stepdelta_ = 0;
+  uint32_t cnt_ = 0, na_ = 0, nb_ = 0, ngap_ = 0, prev_ = 0;
+  int32_t lastb_ = -1;
+  uint32_t resid_[kBlock]{};
+  uint32_t bval_[kBlock]{};
+  uint8_t gaps_[kBlock * 2]{};
+  uint8_t plain_[kMaxB]{};
+  uint8_t outA_[kCapA]{};
+  uint8_t outB_[kCapB]{};
+};
+constexpr size_t Encoder::object_size() { return sizeof(Encoder); }
+
+// ------------------------------------------------------------------ デコーダ
+// 読み終えたあとの状態。版 2 では次の 3 つを区別する。
+//   Ok        … 終端トレーラまで揃い、全 CRC が一致
+//   Truncated … 途中で切れている（電源断など）。切れる前の完全なブロックは正しく返す
+//   Corrupt   … CRC 不一致や矛盾。そのブロック以降は返さない
+// 版 1 のファイルは検査情報がないので、構造が読めれば Ok になる。
+enum class Status { Ok, Truncated, Corrupt, IoError };   // IoError はストリーム版のみ（読み込み失敗・seek 不可）
+
+class Decoder {
+ public:
+  static size_t zstd_workspace_size() { return ZSTD_estimateDCtxSize(); }
+
+  bool init(void* zstd_ws, size_t ws_size) {
+    dctx_ = ZSTD_initStaticDCtx(zstd_ws, ws_size);
+    return dctx_ != nullptr && ws_size >= zstd_workspace_size();
+  }
+  // ファイル全体（メモリ上）を開く。版 1 と版 2 を読める。
+  bool open(const uint8_t* data, size_t len) {
+    data_ = data; len_ = len; status_ = Status::Corrupt;
+    if (len < kFileHeader) return false;
+    uint32_t hl = file_header_len(data);
+    if (!hl || len < hl || !parse_file_header(data, info_)) return false;
+    ver_ = info_.version;
+    dtype_ = info_.dtype;
+    status_ = Status::Ok;
+    return true;
+  }
+  DType dtype() const { return dtype_; }
+  int version() const { return ver_; }
+  const FileInfo& info() const { return info_; }
+  Status status() const { return status_; }   // 直前の scan_anomalies / decode_all の結果
+
+  // Stream B だけを読み、異常点を f(全体インデックス, 生の 4 バイト値) で返す。A は展開しない。
+  // 版 2 ではヘッダと B の CRC を検査する（A は読まないので A の破損はここでは検出しない）。
+  // 戻り値: Ok か Truncated なら true（Truncated でも切れる前の異常は全部返している）。
+  template <class F>
+  bool scan_anomalies(F&& f) {
+    size_t off = info_.header_len;
+    uint64_t base = 0;
+    Walk w;
+    while (next(off, w)) {
+      if (!read_b(w.b)) return fail();
+      for (uint32_t t = 0; t < w.b.nb; ++t) f(base + bpos_[t], bval_[t]);
+      base += w.b.n;
+      off = w.b.next;
+    }
+    return status_ != Status::Corrupt;
+  }
+  // 全件復元。out に生の 4 バイト値を書き、点数を返す。
+  // Corrupt なら SIZE_MAX。Truncated なら切れる前の完全なブロックぶんの点数を返す（status() で確認）。
+  size_t decode_all(uint32_t* out, size_t cap) {
+    size_t off = info_.header_len, total = 0;
+    Walk w;
+    while (next(off, w)) {
+      const Blk& b = w.b;
+      if (total + b.n > cap) { fail(); return SIZE_MAX; }
+      if (!read_b(b) || !read_a(b)) { fail(); return SIZE_MAX; }
+      uint32_t ia = 0, ib = 0, prev = 0;
+      for (uint32_t p = 0; p < b.n; ++p) {
+        if (ib < b.nb && bpos_[ib] == p) {
+          out[total + p] = bval_[ib++];
+        } else {
+          prev += unzigzag(resid_[ia++]);
+          out[total + p] = from_dom(prev, dtype_);
+        }
+      }
+      total += b.n;
+      off = b.next;
+    }
+    return status_ == Status::Corrupt ? SIZE_MAX : total;
+  }
+
+ private:
+  struct Blk { uint32_t n, nb, la, lb, flags, crcA, crcB; size_t a, b, next; };
+  struct Walk { Blk b; uint32_t nblocks = 0; uint64_t total = 0; uint32_t chain = 0; bool started = false; };
+  bool fail() { status_ = Status::Corrupt; return false; }
+
+  // 次のブロックを読む。終端・切れ・破損では false を返し status_ を決める。
+  bool next(size_t off, Walk& w) {
+    if (!w.started) { w = Walk{}; w.started = true; status_ = Status::Ok; }
+    else { ++w.nblocks; w.total += w.b.n; }
+    const size_t rem = len_ - off;
+    if (ver_ == 1) {
+      if (rem == 0) { status_ = Status::Ok; return false; }
+      if (!header_v1(off, w.b)) return fail();
+      return true;
+    }
+    // 版 2 / 3
+    if (rem == 0) { status_ = Status::Truncated; return false; }          // トレーラなし
+    if (rem >= 4 && get_u32(data_ + off) == kTrailerMagic) {
+      if (rem < kTrailer) { status_ = Status::Truncated; return false; }
+      const uint8_t* t = data_ + off;
+      uint64_t tot; std::memcpy(&tot, t + 8, 8);
+      bool ok = rem == kTrailer && get_u32(t + 20) == crc32c(0, t, 20) && get_u32(t + 4) == w.nblocks &&
+                tot == w.total && get_u32(t + 16) == w.chain;
+      status_ = ok ? Status::Ok : Status::Corrupt;
+      return false;
+    }
+    const uint32_t hl = block_header_len(ver_);
+    if (rem < hl) { status_ = Status::Truncated; return false; }
+    const uint8_t* h = data_ + off;
+    BlockHdr bh;
+    if (!parse_block_header(h, ver_, bh)) return fail();
+    if (ver_ >= 3 && bh.seq != w.nblocks) return fail();                  // ブロック番号の連続性
+    Blk& b = w.b;
+    b.n = bh.n; b.nb = bh.nb; b.la = bh.la; b.lb = bh.lb; b.flags = bh.flags; b.crcA = bh.crcA; b.crcB = bh.crcB;
+    if (b.la > Encoder::kCapA || b.lb > Encoder::kCapB) return fail();
+    b.a = off + hl;
+    if (static_cast<uint64_t>(b.la) + b.lb > len_ - b.a) { status_ = Status::Truncated; return false; }
+    b.b = b.a + b.la;
+    b.next = b.b + b.lb;
+    w.chain = crc32c(w.chain, h + hl - 4, 4);
+    return true;
+  }
+  bool header_v1(size_t off, Blk& b) const {
+    if (len_ - off < kBlockHeaderV1) return false;
+    const uint8_t* h = data_ + off;
+    b.n = get_u32(h); b.nb = get_u32(h + 4); b.la = get_u32(h + 8); b.lb = get_u32(h + 12); b.flags = get_u32(h + 16);
+    if (b.n == 0 || b.n > kBlock || b.nb > b.n) return false;
+    b.a = off + kBlockHeaderV1;
+    if (b.la > len_ - b.a) return false;
+    b.b = b.a + b.la;
+    if (b.lb > len_ - b.b) return false;
+    b.next = b.b + b.lb;
+    return true;
+  }
+  bool unpack(const uint8_t* src, size_t n, bool stored, uint8_t* dst, size_t want) {
+    if (stored) {
+      if (n != want) return false;
+      if (n) std::memcpy(dst, src, n);
+      return true;
+    }
+    size_t z = ZSTD_decompressDCtx(dctx_, dst, want, src, n);
+    return !ZSTD_isError(z) && z == want;
+  }
+  bool read_a(const Blk& b) {
+    if (ver_ >= 2 && crc32c(0, data_ + b.a, b.la) != b.crcA) return false;
+    uint32_t na = b.n - b.nb;
+    if (!unpack(data_ + b.a, b.la, b.flags & 1, plain_, static_cast<size_t>(na) * 4)) return false;
+    unshuffle4(plain_, na, resid_);
+    return true;
+  }
+  bool read_b(const Blk& b) {
+    if (ver_ >= 2 && crc32c(0, data_ + b.b, b.lb) != b.crcB) return false;
+    if (b.nb == 0) return b.lb == 0;
+    // B の平文長は varint の長さ次第なので、上限まで展開して実長を確かめる
+    size_t got;
+    if (b.flags & 2) {
+      if (b.lb > sizeof(plain_)) return false;
+      std::memcpy(plain_, data_ + b.b, b.lb);
+      got = b.lb;
+    } else {
+      got = ZSTD_decompressDCtx(dctx_, plain_, sizeof(plain_), data_ + b.b, b.lb);
+      if (ZSTD_isError(got)) return false;
+    }
+    size_t q = 0;
+    int64_t pos = -1;
+    for (uint32_t t = 0; t < b.nb; ++t) {
+      uint32_t g = 0; int sh = 0;
+      for (;;) {
+        if (q >= got || sh > 14) return false;
+        uint8_t c = plain_[q++];
+        g |= static_cast<uint32_t>(c & 0x7F) << sh;
+        sh += 7;
+        if (!(c & 0x80)) break;
+      }
+      pos += static_cast<int64_t>(g) + 1;
+      if (pos >= b.n) return false;
+      bpos_[t] = static_cast<uint32_t>(pos);
+    }
+    if (got - q != static_cast<size_t>(b.nb) * 4) return false;
+    unshuffle4(plain_ + q, b.nb, bval_);
+    return true;
+  }
+
+  ZSTD_DCtx* dctx_ = nullptr;
+  const uint8_t* data_ = nullptr;
+  size_t len_ = 0;
+  DType dtype_ = DType::I32;
+  int ver_ = 2;
+  FileInfo info_{};
+  Status status_ = Status::Ok;
+  uint32_t resid_[kBlock]{};
+  uint32_t bpos_[kBlock]{};
+  uint32_t bval_[kBlock]{};
+  uint8_t plain_[Encoder::kMaxB]{};
+};
+
+// ================================================================== ストリーム版デコーダ
+// ファイル全体をメモリに置かずに読む。形式は版 1 / 版 2 のまま（変更なし）。
+//
+// Reader:
+//   read(user, dst, n) … 最大 n バイト読む。n 未満を返すのはファイル末尾のときだけ。SIZE_MAX で I/O エラー。
+//   seek(user, off)    … 先頭からの絶対位置へ移動（任意）。null なら読み捨てで前に進む（scan と全件復元は動く。
+//                        decode_range と索引からのジャンプには seek が必要）。
+// ブロック索引（BlockIndex）:
+//   呼び出し側が渡す uint64_t 配列に「ブロック番号 → ファイル位置」を貯める。配列が一杯になったら
+//   1 つおきに間引いて間隔を 2 倍にするので、どんなに大きなファイルでも固定メモリで収まる。
+//   間引いた場合は、近い索引点からヘッダだけを辿って（ペイロードは seek で飛ばす）目的のブロックへ行く。
+//   版 2 のブロックは最後の 1 つを除いて必ず 4,096 点なので、サンプル番号 → ブロック番号は割り算で決まる
+//   （辿るときに n == 4096 を検査し、違えば Corrupt）。
+//   索引は scan_anomalies / decode_blocks / build_index のどれでも、ついでに作れる。
+//   トレーラのない Truncated ファイルでも、切れる前までの索引ができる。
+struct Reader {
+  size_t (*read)(void* user, void* dst, size_t n) = nullptr;
+  bool (*seek)(void* user, uint64_t off) = nullptr;
+  void* user = nullptr;
+};
+
+struct BlockIndex {
+  uint64_t* off = nullptr;   // 呼び出し側の配列（8 B × cap）
+  uint32_t cap = 0;          // 2 以上
+  uint32_t count = 0;        // 埋まっている要素数（要素 e はブロック e << shift の位置）
+  uint32_t shift = 0;        // 間引きの段数（間隔 = 2^shift ブロック）
+  uint64_t nblocks = 0;      // 確認できたブロック数
+  uint64_t total = 0;        // 確認できた点数
+  uint32_t last_n = 0;       // 最後のブロックの点数
+  bool complete = false;     // トレーラ（版 2）またはファイル末尾（版 1）まで正しく辿れた
+  void reset(uint64_t* buf, uint32_t c) { off = buf; cap = c; count = 0; shift = 0; nblocks = 0; total = 0; last_n = 0; complete = false; }
+  void add(uint64_t blk, uint64_t pos) {
+    if (blk & ((uint64_t(1) << shift) - 1)) return;
+    if (count == cap) {                          // 一杯: 1 つおきに残して間隔を 2 倍に
+      const uint32_t keep = (cap + 1) / 2;       // 偶数番目（= 新しい間隔の倍数のブロック）を残す
+      for (uint32_t i = 0; i < keep; ++i) off[i] = off[2 * i];
+      count = keep;
+      ++shift;
+      if (blk & ((uint64_t(1) << shift) - 1)) return;
+    }
+    off[count++] = pos;
+  }
+};
+
+// 破損の理由（ストリーム版）。CLI の corrupt_blocks[].reason にそのまま使う。
+enum class Fail : uint8_t {
+  None, HeaderCrc, HeaderInvalid, Sequence, ShortBlockNotLast, CrcA, CrcB, DecodeA, DecodeB,
+  TrailerCrc, TrailerMismatch, ExtraBytes, BlockHeaderShort, FileHeader
+};
+inline const char* fail_name(Fail f) {
+  switch (f) {
+    case Fail::None: return "none";
+    case Fail::HeaderCrc: return "crcH_mismatch";
+    case Fail::HeaderInvalid: return "header_invalid";
+    case Fail::Sequence: return "sequence_mismatch";
+    case Fail::ShortBlockNotLast: return "short_block_not_last";
+    case Fail::CrcA: return "crcA_mismatch";
+    case Fail::CrcB: return "crcB_mismatch";
+    case Fail::DecodeA: return "decodeA_failed";
+    case Fail::DecodeB: return "decodeB_failed";
+    case Fail::TrailerCrc: return "trailer_crc_mismatch";
+    case Fail::TrailerMismatch: return "trailer_count_mismatch";
+    case Fail::ExtraBytes: return "extra_bytes_after_trailer";
+    case Fail::BlockHeaderShort: return "block_header_short";
+    case Fail::FileHeader: return "file_header_invalid";
+  }
+  return "unknown";
+}
+// ペイロードだけが壊れている（ヘッダは CRC を通っているので長さが信頼でき、飛ばして続けられる）
+inline bool fail_is_payload(Fail f) { return f == Fail::CrcA || f == Fail::CrcB || f == Fail::DecodeA || f == Fail::DecodeB; }
+// 破損ブロックを飛ばして続けるときに呼ぶ（block: ブロック番号, base: 先頭インデックス, n: 点数）
+using CorruptHandler = void (*)(void* user, uint64_t block, uint64_t base, uint32_t n, Fail reason);
+
+class StreamDecoder {
+ public:
+  static size_t zstd_workspace_size() { return ZSTD_estimateDCtxSize(); }
+
+  bool init(void* zstd_ws, size_t ws_size) {
+    dctx_ = ZSTD_initStaticDCtx(zstd_ws, ws_size);
+    return dctx_ != nullptr && ws_size >= zstd_workspace_size();
+  }
+  // Reader の現在位置がファイル先頭であること。ファイルヘッダを読んで検査する。
+  bool open(Reader r) {
+    r_ = r; pos_ = 0; status_ = Status::Corrupt; fail_ = Fail::FileHeader; fail_blk_ = 0;
+    uint8_t h[kFileHeaderV4];
+    size_t g = rd(h, kFileHeader);
+    if (g == SIZE_MAX) { status_ = Status::IoError; return false; }
+    if (g < kFileHeader) return false;
+    uint32_t hl = file_header_len(h);
+    if (!hl) return false;
+    if (hl > kFileHeader) {
+      size_t g2 = rd(h + kFileHeader, hl - kFileHeader);
+      if (g2 == SIZE_MAX) { status_ = Status::IoError; return false; }
+      if (g2 < hl - kFileHeader) return false;
+    }
+    if (!parse_file_header(h, info_)) return false;
+    ver_ = info_.version;
+    dtype_ = info_.dtype;
+    status_ = Status::Ok; fail_ = Fail::None;
+    return true;
+  }
+  DType dtype() const { return dtype_; }
+  int version() const { return ver_; }
+  const FileInfo& info() const { return info_; }
+  Status status() const { return status_; }
+  // 最後の破損の理由とブロック番号（トレーラ系の理由ではブロック数＝トレーラの位置）
+  Fail fail_reason() const { return fail_; }
+  uint64_t fail_block() const { return fail_blk_; }
+  // 寛容モード: ハンドラを設定すると、walk 系（scan / scan_blocks / decode_blocks / build_index）は
+  // ペイロードだけが壊れた版 2/3 のブロックを飛ばして続ける（seek が必要）。飛ばした場合、最終の
+  // status() は Corrupt、終端そのものの状態（Ok / Truncated）は end_status() で分かる。
+  void set_corrupt_handler(CorruptHandler h, void* user) { on_corrupt_ = h; on_corrupt_user_ = user; }
+  // scan / scan_blocks でも A を読んで crcA だけ検査する（展開はしない。版 2/3、既定は off＝A を飛ばす）
+  void set_verify_a(bool on) { verify_a_ = on; }
+  Status end_status() const { return end_status_; }
+  uint64_t skipped_blocks() const { return skipped_; }
+  // 正しいトレーラを読めたか、とその総点数
+  bool trailer_ok() const { return trailer_ok_; }
+  uint64_t trailer_total() const { return trailer_total_; }
+
+  // 異常一覧。ヘッダと B だけを読み、A は seek（なければ読み捨て）で飛ばす。
+  // f(全体インデックス, 生の 4 バイト値)。idx を渡すとブロック索引も作る。
+  template <class F>
+  bool scan_anomalies(F&& f, BlockIndex* idx = nullptr) {
+    return scan(f, [](uint64_t, const BlockHdr&) {}, idx);
+  }
+  // 異常一覧とブロックヘッダ（版 3 なら本線の統計・ステップ情報入り）を 1 パスで。A は展開しない。
+  //   on_anomaly(全体インデックス, 生値)、on_block(ブロック先頭インデックス, BlockHdr)
+  template <class F, class G>
+  bool scan(F&& on_anomaly, G&& on_block, BlockIndex* idx = nullptr) {
+    return walk(idx, /*want_a=*/false, /*want_b=*/true, [&](uint64_t base) {
+      for (uint32_t t = 0; t < b_.nb; ++t) on_anomaly(base + bpos_[t], bval_[t]);
+      on_block(base, b_);
+    });
+  }
+  // 全件復元（ブロック単位）。f(先頭インデックス, 値の配列, 点数≦4096) をブロックごとに呼ぶ。
+  // 渡す値はそのブロックの CRC を通ったもの。ファイル全体の整合（トレーラ）は最後に status() で分かる。
+  template <class F>
+  bool decode_blocks(F&& f, BlockIndex* idx = nullptr) {
+    return walk(idx, true, true, [&](uint64_t base) {
+      merge();
+      f(base, blk_, b_.n);
+    });
+  }
+  // ヘッダだけを辿って索引を作る（A も B も読まない。ヘッダの CRC だけ検査）。
+  bool build_index(BlockIndex& idx) {
+    return walk(&idx, false, false, [](uint64_t) {});
+  }
+  // ヘッダだけを辿ってブロックヘッダ（版 3 は統計入り）を返す。A も B も読まない。
+  template <class G>
+  bool scan_blocks(G&& on_block, BlockIndex* idx = nullptr) {
+    return walk(idx, false, false, [&](uint64_t base) { on_block(base, b_); });
+  }
+
+  // [start, start+count) を復元して out に書き、書いた点数を返す（範囲がデータ末尾を越える分は書かない）。
+  // 対象ブロックの crcH / crcA / crcB を検査し、破損なら SIZE_MAX（status() == Corrupt）。
+  // 範囲がデータ末尾に達した場合は、続きがトレーラなら Ok、切れていれば Truncated。
+  // idx は省略可（なければ先頭からヘッダを辿る）。seek が必要。
+  size_t decode_range(uint64_t start, size_t count, uint32_t* out, const BlockIndex* idx = nullptr, uint8_t* is_b = nullptr) {
+    if (!r_.seek) { status_ = Status::IoError; return SIZE_MAX; }
+    status_ = Status::Ok; fail_ = Fail::None;
+    if (count == 0) return 0;
+    const uint64_t first = start / kBlock;
+    // 出発点: 索引があれば first 以下で最も近い索引点、なければ先頭のブロック
+    uint64_t blk = 0, at = info_.header_len;
+    if (idx && idx->count) {
+      uint64_t e = std::min<uint64_t>(first >> idx->shift, idx->count - 1);
+      blk = e << idx->shift;
+      at = idx->off[e];
+    }
+    if (!seek_to(at)) return SIZE_MAX;
+    size_t done = 0;
+    for (;;) {
+      cur_blk_ = blk;
+      int h = read_header();                    // 1: ブロック, 0: 終端（status_ 設定済み）, -1: 破損/IO
+      if (h < 0) return SIZE_MAX;
+      if (h == 0) return done;
+      if (ver_ >= 3 && b_.seq != blk) { fail(Fail::Sequence); return SIZE_MAX; }   // 索引と実際のブロックがずれていないか
+      const uint64_t base = blk * kBlock;
+      if (base + b_.n <= start) {               // まだ手前: ペイロードを飛ばす
+        if (!skip(static_cast<uint64_t>(b_.la) + b_.lb)) return trunc_or_io(done);
+      } else {
+        int a = read_a(), bb = (a > 0) ? read_b() : a;
+        if (a <= 0 || bb <= 0) return (a < 0 || bb < 0) ? SIZE_MAX : trunc_or_io(done);
+        merge();
+        uint64_t lo = std::max<uint64_t>(start, base), hi = std::min<uint64_t>(start + count, base + b_.n);
+        std::memcpy(out + (lo - start), blk_ + (lo - base), static_cast<size_t>(hi - lo) * 4);
+        if (is_b) {
+          std::memset(is_b + (lo - start), 0, static_cast<size_t>(hi - lo));
+          for (uint32_t t = 0; t < b_.nb; ++t) {
+            uint64_t gi = base + bpos_[t];
+            if (gi >= lo && gi < hi) is_b[gi - start] = 1;
+          }
+        }
+        done = static_cast<size_t>(hi - start);
+        if (hi == start + count) return done;
+      }
+      if (b_.n != kBlock) {                     // 最後のブロックの後ろは終端のはず
+        cur_blk_ = blk + 1;
+        int t = read_header();
+        if (t != 0) { if (t > 0) fail(Fail::ShortBlockNotLast); return t < 0 || t > 0 ? SIZE_MAX : done; }
+        return done;
+      }
+      ++blk;
+    }
+  }
+
+ private:
+
+  // ---- 入出力
+  size_t rd(void* dst, size_t n) {              // n 未満はファイル末尾
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t got = 0;
+    while (got < n) {
+      size_t r = r_.read(r_.user, p + got, n - got);
+      if (r == SIZE_MAX) return SIZE_MAX;
+      if (r == 0) break;
+      got += r;
+    }
+    pos_ += got;
+    return got;
+  }
+  bool seek_to(uint64_t off) {
+    if (!r_.seek || !r_.seek(r_.user, off)) { status_ = Status::IoError; return false; }
+    pos_ = off;
+    return true;
+  }
+  // 前に進む。seek があれば seek（末尾を越えても成功するので、切れは次の読み込みで分かる）。
+  bool skip(uint64_t n) {
+    if (n == 0) return true;
+    if (r_.seek) return seek_to(pos_ + n);
+    while (n) {
+      size_t c = static_cast<size_t>(std::min<uint64_t>(n, sizeof comp_));
+      size_t g = rd(comp_, c);
+      if (g == SIZE_MAX) { status_ = Status::IoError; return false; }
+      if (g < c) { status_ = Status::Truncated; return false; }
+      n -= g;
+    }
+    return true;
+  }
+  bool fail(Fail r) { status_ = Status::Corrupt; fail_ = r; fail_blk_ = cur_blk_; return false; }
+  size_t trunc_or_io(size_t done) { return status_ == Status::IoError || status_ == Status::Corrupt ? SIZE_MAX : (status_ = Status::Truncated, done); }
+
+  // ヘッダを読む。1: ブロック（b_ に格納）、0: 終端（status_ に Ok/Truncated/Corrupt）、-1: 破損 or IO
+  int read_header() {
+    uint8_t h[kBlockHeaderV3];
+    const size_t hl = block_header_len(ver_);
+    size_t g = rd(h, hl);
+    if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
+    if (ver_ == 1) {
+      if (g == 0) { status_ = Status::Ok; return 0; }
+      if (g < hl) { fail(Fail::BlockHeaderShort); return -1; }
+    } else {
+      if (g == 0) { status_ = Status::Truncated; return 0; }
+      if (g >= 4 && get_u32(h) == kTrailerMagic) {
+        trailer_seen_ = true;
+        if (g < kTrailer) { status_ = Status::Truncated; return 0; }
+        if (g > kTrailer) { fail(Fail::ExtraBytes); return -1; }   // トレーラの後ろに余分なバイト
+        std::memcpy(trailer_, h, kTrailer);
+        if (get_u32(h + 20) != crc32c(0, h, 20)) { fail(Fail::TrailerCrc); return -1; }
+        status_ = Status::Ok;
+        return 0;
+      }
+      if (g < hl) { status_ = Status::Truncated; return 0; }
+    }
+    if (ver_ >= 2 && get_u32(h + hl - 4) != crc32c(0, h, hl - 4)) { fail(Fail::HeaderCrc); return -1; }
+    if (!parse_block_header(h, ver_, b_) || b_.la > Encoder::kCapA || b_.lb > Encoder::kCapB) { fail(Fail::HeaderInvalid); return -1; }
+    last_crch_ = b_.crcH;
+    return 1;
+  }
+  // ペイロードを comp_ に読む。1: 成功、0: 切れ（status_=Truncated）、-1: IO
+  int read_payload(uint32_t len) {
+    size_t g = rd(comp_, len);
+    if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
+    if (g < len) { status_ = Status::Truncated; return 0; }
+    return 1;
+  }
+  int read_a() {   // 1 / 0（切れ）/ -1（破損・IO）
+    int r = read_payload(b_.la);
+    if (r <= 0) return r;
+    if (ver_ >= 2 && crc32c(0, comp_, b_.la) != b_.crcA) { fail(Fail::CrcA); return -1; }
+    const uint32_t na = b_.n - b_.nb;
+    const size_t want = static_cast<size_t>(na) * 4;
+    if (b_.flags & 1) {
+      if (b_.la != want) { fail(Fail::DecodeA); return -1; }
+      if (want) std::memcpy(plain_, comp_, want);
+    } else {
+      size_t z = ZSTD_decompressDCtx(dctx_, plain_, want, comp_, b_.la);
+      if (ZSTD_isError(z) || z != want) { fail(Fail::DecodeA); return -1; }
+    }
+    unshuffle4(plain_, na, resid_);
+    return 1;
+  }
+  int read_b() {
+    int r = read_payload(b_.lb);
+    if (r <= 0) return r;
+    if (ver_ >= 2 && crc32c(0, comp_, b_.lb) != b_.crcB) { fail(Fail::CrcB); return -1; }
+    if (b_.nb == 0) { if (b_.lb != 0) { fail(Fail::DecodeB); return -1; } return 1; }
+    size_t got;
+    if (b_.flags & 2) {
+      if (b_.lb > sizeof(plain_)) { fail(Fail::DecodeB); return -1; }
+      std::memcpy(plain_, comp_, b_.lb);
+      got = b_.lb;
+    } else {
+      got = ZSTD_decompressDCtx(dctx_, plain_, sizeof(plain_), comp_, b_.lb);
+      if (ZSTD_isError(got)) { fail(Fail::DecodeB); return -1; }
+    }
+    size_t q = 0;
+    int64_t pos = -1;
+    for (uint32_t t = 0; t < b_.nb; ++t) {
+      uint32_t g = 0; int sh = 0;
+      for (;;) {
+        if (q >= got || sh > 14) { fail(Fail::DecodeB); return -1; }
+        uint8_t c = plain_[q++];
+        g |= static_cast<uint32_t>(c & 0x7F) << sh;
+        sh += 7;
+        if (!(c & 0x80)) break;
+      }
+      pos += static_cast<int64_t>(g) + 1;
+      if (pos >= b_.n) { fail(Fail::DecodeB); return -1; }
+      bpos_[t] = static_cast<uint32_t>(pos);
+    }
+    if (got - q != static_cast<size_t>(b_.nb) * 4) { fail(Fail::DecodeB); return -1; }
+    unshuffle4(plain_ + q, b_.nb, bval_);
+    return 1;
+  }
+  void merge() {
+    uint32_t ia = 0, ib = 0, prev = 0;
+    for (uint32_t p = 0; p < b_.n; ++p) {
+      if (ib < b_.nb && bpos_[ib] == p) {
+        blk_[p] = bval_[ib++];
+      } else {
+        prev += unzigzag(resid_[ia++]);
+        blk_[p] = from_dom(prev, dtype_);
+      }
+    }
+  }
+
+  // 先頭から全ブロックを辿る共通処理。on_block(base) は各ブロックの読み込み後に呼ぶ。
+  template <class G>
+  bool walk(BlockIndex* idx, bool want_a, bool want_b, G&& on_block) {
+    if (!seek_or_rewind()) return false;
+    if (idx) idx->reset(idx->off, idx->cap);
+    uint64_t nblocks = 0, total = 0;
+    uint32_t chain = 0, prev_n = kBlock;
+    uint64_t last_here = 0;
+    bool last_skipped = false;   // 直前のブロックのペイロード末尾を seek で飛ばした（実在を未確認）
+    bool had_corrupt = false;
+    trailer_seen_ = false; trailer_ok_ = false; trailer_total_ = 0;
+    fail_ = Fail::None; skipped_ = 0; end_status_ = Status::Ok;
+    // ペイロードの破損を飛ばして続けられるか（寛容モード・版 2/3・seek あり・ヘッダは CRC 済み）
+    auto tolerate = [&](uint64_t here, uint64_t nb, uint64_t tot) -> bool {
+      if (!on_corrupt_ || ver_ < 2 || !r_.seek || !fail_is_payload(fail_)) return false;
+      on_corrupt_(on_corrupt_user_, nb, tot, b_.n, fail_);
+      if (!seek_to(here + block_header_len(ver_) + b_.la + b_.lb)) return false;
+      status_ = Status::Ok;
+      had_corrupt = true;
+      ++skipped_;
+      return true;
+    };
+    for (;;) {
+      const uint64_t here = pos_;
+      cur_blk_ = nblocks;
+      int h = read_header();
+      if (h < 0) return false;
+      if (h == 0) {
+        // seek は末尾を越えても成功するので、トレーラなしで終わったときは直前ブロックの最終バイトが
+        // 本当にあるかを 1 バイト読んで確かめる。無ければそのブロックは切れていたので数えない。
+        if (status_ == Status::Truncated && last_skipped && nblocks > 0 && pos_ > last_here) {
+          uint8_t one;
+          if (!seek_to(pos_ - 1)) return false;
+          size_t g = rd(&one, 1);
+          if (g == SIZE_MAX) { status_ = Status::IoError; return false; }
+          status_ = Status::Truncated;
+          if (g == 0) {
+            --nblocks; total -= prev_n;
+            if (idx) {
+              if (idx->count && idx->off[idx->count - 1] == last_here) --idx->count;
+              idx->nblocks = nblocks; idx->total = total; idx->last_n = kBlock;
+            }
+          }
+        }
+        break;
+      }
+      if (prev_n != kBlock) return fail(Fail::ShortBlockNotLast);    // 4,096 点未満のブロックの後ろに続きがある
+      if (ver_ >= 3 && b_.seq != nblocks) return fail(Fail::Sequence);   // ブロック番号の連続性
+      if (idx) idx->add(nblocks, here);
+      if (ver_ >= 2) chain = crc32c(chain, &last_crch_, 4);
+      bool skipped_tail = false, bad = false;
+      if (want_a) {
+        int a = read_a();
+        if (a < 0) { if (!tolerate(here, nblocks, total)) return false; bad = true; skipped_tail = true; }
+        else if (a == 0) break;
+      } else if (verify_a_ && ver_ >= 2) {
+        int a = read_payload(b_.la);
+        if (a < 0) return false;
+        if (a == 0) break;
+        if (crc32c(0, comp_, b_.la) != b_.crcA) { fail(Fail::CrcA); if (!tolerate(here, nblocks, total)) return false; bad = true; skipped_tail = true; }
+      } else { if (!skip(b_.la)) { if (status_ == Status::Truncated) break; return false; } skipped_tail = b_.la > 0 && r_.seek; }
+      if (!bad) {
+        if (want_b) {
+          int b = read_b();
+          if (b < 0) { if (!tolerate(here, nblocks, total)) return false; bad = true; skipped_tail = true; }
+          else if (b == 0) break;
+          else skipped_tail = skipped_tail && b_.lb == 0;
+        } else { if (!skip(b_.lb)) { if (status_ == Status::Truncated) break; return false; } skipped_tail = skipped_tail || (b_.lb > 0 && r_.seek); }
+      }
+      last_here = here;
+      last_skipped = skipped_tail;
+      if (!bad) on_block(total);
+      prev_n = b_.n;
+      ++nblocks;
+      total += b_.n;
+      if (idx) { idx->nblocks = nblocks; idx->total = total; idx->last_n = b_.n; }
+    }
+    // 終端の検査（版 2: トレーラの中身を照合）
+    if (ver_ >= 2 && status_ == Status::Ok) {
+      uint64_t tot; std::memcpy(&tot, trailer_ + 8, 8);
+      if (get_u32(trailer_ + 4) != nblocks || tot != total || get_u32(trailer_ + 16) != chain) return fail(Fail::TrailerMismatch);
+      trailer_ok_ = true; trailer_total_ = tot;
+    }
+    end_status_ = status_;
+    if (idx) idx->complete = status_ == Status::Ok && !had_corrupt;
+    const bool ended = status_ == Status::Ok || status_ == Status::Truncated;
+    if (had_corrupt && ended) status_ = Status::Corrupt;
+    return ended;   // 寛容モードで飛ばした場合も、終端まで辿れたら true（status() は Corrupt）
+  }
+  bool seek_or_rewind() {
+    if (pos_ == info_.header_len) return true;     // open 直後
+    return seek_to(info_.header_len);
+  }
+
+  ZSTD_DCtx* dctx_ = nullptr;
+  Reader r_{};
+  uint64_t pos_ = 0;
+  DType dtype_ = DType::I32;
+  int ver_ = 2;
+  Status status_ = Status::Ok;
+  FileInfo info_{};
+  BlockHdr b_{};
+  bool trailer_seen_ = false;
+  bool trailer_ok_ = false;
+  uint64_t trailer_total_ = 0;
+  Status end_status_ = Status::Ok;
+  Fail fail_ = Fail::None;
+  uint64_t fail_blk_ = 0, cur_blk_ = 0, skipped_ = 0;
+  CorruptHandler on_corrupt_ = nullptr;
+  bool verify_a_ = false;
+  void* on_corrupt_user_ = nullptr;
+  uint32_t last_crch_ = 0;
+  uint8_t trailer_[kTrailer]{};
+  uint32_t resid_[kBlock]{};
+  uint32_t bpos_[kBlock]{};
+  uint32_t bval_[kBlock]{};
+  uint32_t blk_[kBlock]{};
+  uint8_t comp_[Encoder::kCapB]{};
+  uint8_t plain_[Encoder::kMaxB]{};
+};
+
+}  // namespace splog

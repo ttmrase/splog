@@ -1,0 +1,113 @@
+# splog
+
+**Lossless time-series logs with a built-in anomaly index.**
+[日本語](README.ja.md)
+
+splog stores a numeric time series (sensor readings, instrument output, equipment
+monitoring) in a compact file. The file splits into two streams:
+
+- **Stream A (mainline):** the normal points, delta-coded and compressed with zstd.
+- **Stream B (anomaly index):** the points that a robust detector flagged as unusual,
+  with their positions.
+
+You can answer "where are the unusual parts?" by reading stream B and the block
+headers only, without decompressing the mainline. Decoding always restores every
+value bit-exactly, including NaN, ±0 and ±Inf. The detector only decides which
+stream a point goes into; it never changes a value.
+
+On our benchmarks the file is about the same size as plain delta + byte-shuffle +
+zstd (±1%). Stuck-value spikes, such as drops to 0 or rail values, compress better.
+So the anomaly index costs essentially no space.
+
+## Install
+
+Download a binary for Windows, Linux or macOS from the Releases page. Or build from
+source. The build needs CMake 3.16+ and a C++17 compiler (GCC, Clang or MSVC). There
+are no other dependencies, because zstd is bundled.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure   # optional; Python tests need numpy
+```
+
+The single executable is `build/splog` (`build/Release/splog.exe` with Visual Studio).
+Without CMake, run `scripts/build_unix.sh` (Linux/macOS) or `scripts\build_win_clang.bat`
+(Windows with LLVM clang).
+
+## Quick start
+
+```sh
+# CSV with an ISO 8601 time column -> splog (time axis and unit detected automatically)
+splog encode temperature.csv temperature.splg
+
+# What is in the file, and where are the unusual parts? (JSON)
+splog summary temperature.splg
+
+# Look closely at one place
+splog zoom temperature.splg --center 12345 --window 20
+
+# Get the values back (exactly as written in the CSV)
+splog decode temperature.splg --out restored.csv
+```
+
+## Input
+
+| Input | How |
+|---|---|
+| CSV / TSV | Delimiter, header row, unit row, quotes, BOM, CRLF and `#` comments are detected automatically. Choose columns with `--column NAME\|N` and `--time-column NAME\|N`. |
+| stdin | Use `-` as the input path. Use `-` as the output path to write to stdout. |
+| Raw binary | Little-endian values: `--type i32\|f32\|i16\|u16\|f64`. |
+
+- **Values are lossless by default.** Decimal text such as `23.45` is stored as an
+  integer times 10^-d, and decodes back to the same text. splog refuses a
+  conversion that would change values (float64 → float32, or decimals with too many
+  digits for int32) and exits with code 3. Add `--allow-lossy` to accept the change.
+  The file then records how many points changed and the largest absolute error.
+- **Missing values** (empty, `NaN`, `NA`) are an error unless you pass
+  `--allow-missing`. A blank line in the middle of the data counts as missing; it is
+  never skipped silently.
+- **Time axis:** splog takes the start time and the period (the median interval) from
+  the time column. You can also set them with `--start 2026-12-03T09:00:00+09:00` and
+  `--period 300s|5min|360Hz`. Where the recorded timestamps jump, splog stores the
+  real time at that point (up to 4 jumps), so the times it reports stay exact.
+- Name and unit: `--name`, `--unit`. splog also reads them from headers such as
+  `temp (degC)` or `温度[°C]`.
+
+## Commands
+
+| Command | Output |
+|---|---|
+| `splog encode <in> <out>` | splog file and a short report |
+| `splog summary <file>` | JSON: health (CRC, corrupt blocks), detector settings, series metadata, anomaly statistics, top events, stuck values, steps, notable blocks |
+| `splog compare <a> <b>` | JSON: differences in anomaly counts, where they changed, and whether the detector settings match |
+| `splog zoom <file>` | JSON or CSV rows `[index, value, is_anomaly]` for a range |
+| `splog decode <file>` | CSV (`index,time,value`) or raw values (`--format raw\|raw-src`) |
+| `splog info <file>` | JSON from the file header only (instant) |
+
+Every position in the output is a 0-based index. Ranges are half-open
+`[start, end)`. When the file has a time axis, splog adds `*_time` (ISO 8601) and
+`duration_s` fields. See [docs/CLI.md](docs/CLI.md) for the JSON fields and
+[docs/FORMAT.md](docs/FORMAT.md) for the file format.
+
+## Robustness
+
+- Every block carries CRC32C checksums. A trailer records the block count and total
+  length, so splog detects truncation, bit flips, missing or reordered blocks.
+- A damaged file still yields every intact block. `summary` and `zoom` list the
+  corrupt ranges explicitly (`corrupt_blocks`), and never invent values for them.
+- The core encoder and decoder do no heap allocation after `init`.
+
+## Limitations
+
+- One series per file. For a multi-column CSV, encode each column separately.
+- Values are stored as 32-bit integers or float32. float64 data that float32 cannot
+  represent needs `--allow-lossy`.
+- The detector flags points that stand out from the local level, such as spikes,
+  steps, dropouts and stuck values. It does not see changes in shape or rhythm alone,
+  such as a slow drift or a beat that is merely early.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Bundled zstd is BSD-licensed, see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

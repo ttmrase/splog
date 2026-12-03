@@ -1,0 +1,101 @@
+cmake_minimum_required(VERSION 3.16)
+project(splog VERSION 0.1.0 LANGUAGES C CXX)
+
+# splog: lossless time-series log with an anomaly index.
+#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build --config Release
+#   ctest --test-dir build -C Release --output-on-failure
+# Options:
+#   SPLOG_SANITIZE=ON   build with AddressSanitizer + UndefinedBehaviorSanitizer (GCC/Clang)
+#   SPLOG_TESTS=OFF     do not build the C++ tests
+#   SPLOG_LEGACY=OFF    do not build the separate splog-cli / splog_enc executables
+
+option(SPLOG_SANITIZE "Build with ASan/UBSan" OFF)
+option(SPLOG_TESTS "Build tests" ON)
+option(SPLOG_LEGACY "Also build splog-cli and splog_enc" ON)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Directory layout: the repository uses src/, tests/, third_party/; the development tree keeps everything flat.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/splog.hpp")
+  set(SPLOG_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  set(SPLOG_TESTDIR "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+else()
+  set(SPLOG_SRC "${CMAKE_CURRENT_SOURCE_DIR}")
+  set(SPLOG_TESTDIR "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+set(ZSTD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd")
+
+if(MSVC)
+  add_compile_options(/utf-8 /W3)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+else()
+  add_compile_options(-Wall -Wextra)
+endif()
+if(WIN32)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+if(SPLOG_SANITIZE AND NOT MSVC)
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# zstd 1.5.7 (single-file amalgamation, BSD license; see THIRD_PARTY_NOTICES.md)
+add_library(splog_zstd STATIC "${ZSTD_DIR}/zstd.c")
+target_include_directories(splog_zstd PUBLIC "${ZSTD_DIR}")
+set_target_properties(splog_zstd PROPERTIES C_STANDARD 99)
+if(NOT MSVC)
+  target_compile_options(splog_zstd PRIVATE -w)
+endif()
+
+find_package(Threads)
+set(SPLOG_LIBS splog_zstd)
+if(Threads_FOUND)
+  list(APPEND SPLOG_LIBS Threads::Threads)
+endif()
+if(WIN32)
+  list(APPEND SPLOG_LIBS shell32)
+endif()
+
+# The single tool
+add_executable(splog "${SPLOG_SRC}/splog_main.cpp" "${SPLOG_SRC}/splog_enc.cpp" "${SPLOG_SRC}/splog_cli.cpp")
+target_compile_definitions(splog PRIVATE SPLOG_EMBED SPLOG_VERSION="${PROJECT_VERSION}")
+target_link_libraries(splog PRIVATE ${SPLOG_LIBS})
+install(TARGETS splog RUNTIME DESTINATION bin)
+
+if(SPLOG_LEGACY)
+  add_executable(splog-cli "${SPLOG_SRC}/splog_cli.cpp")
+  target_link_libraries(splog-cli PRIVATE ${SPLOG_LIBS})
+  add_executable(splog_enc "${SPLOG_SRC}/splog_enc.cpp")
+  target_link_libraries(splog_enc PRIVATE ${SPLOG_LIBS})
+endif()
+
+if(SPLOG_TESTS)
+  enable_testing()
+  add_executable(splog_test_core "${SPLOG_TESTDIR}/test.cpp")
+  target_include_directories(splog_test_core PRIVATE "${SPLOG_SRC}")
+  target_link_libraries(splog_test_core PRIVATE ${SPLOG_LIBS})
+  add_executable(splog_test_stream "${SPLOG_TESTDIR}/test_stream.cpp")
+  target_include_directories(splog_test_stream PRIVATE "${SPLOG_SRC}")
+  target_link_libraries(splog_test_stream PRIVATE ${SPLOG_LIBS})
+  set(SPLOG_DATA "${SPLOG_TESTDIR}/data")
+  add_test(NAME core COMMAND splog_test_core "${SPLOG_DATA}")
+  add_test(NAME stream COMMAND splog_test_stream "${SPLOG_DATA}")
+  set_tests_properties(core stream PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL")
+  # Python tests (need Python 3 + numpy). They drive the single tool through small wrappers.
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND AND SPLOG_LEGACY)
+    add_test(NAME encode_cli COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_enc.py"
+             $<TARGET_FILE:splog_enc> $<TARGET_FILE:splog-cli> "${CMAKE_CURRENT_BINARY_DIR}/enctest")
+    add_test(NAME cli_json COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_cli.py"
+             $<TARGET_FILE:splog-cli> $<TARGET_FILE:splog_enc> "${SPLOG_DATA}" "${CMAKE_CURRENT_BINARY_DIR}/clitest")
+    add_test(NAME single_tool COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_single.py"
+             $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/singletest")
+    set_tests_properties(encode_cli cli_json single_tool PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL ")
+  endif()
+endif()

@@ -1,0 +1,125 @@
+# splog command line and JSON output (schema_version 1)
+
+## Conventions
+
+- Every JSON document has `"schema_version": 1` and `"command"`.
+- Positions are 0-based indices. Ranges are half-open `[start, end)`.
+- Values are real values. For a file stored as an integer times 10^scale_exp, the
+  output already shows the scaled, exact decimal. A float32 value appears as
+  `{"value": number | "NaN" | "Inf" | "-Inf", "bits": "0x…"}`; `bits` is
+  authoritative.
+- `status` is `"ok"`, `"truncated"` or `"corrupt"`. `valid_samples` counts the points
+  that were read correctly. `corrupt_blocks` is a list of
+  `{block, start, end, reason}`. An `end` of null means nothing after `start` could
+  be read.
+- "Anomalies" always means `detected_anomalies`: the points the detector put in
+  stream B under the settings in `detector`. A count of 0 does not prove there are no
+  anomalies.
+- When the file has a time axis, splog adds a `*_time` field (ISO 8601) next to
+  positions and a `duration_s` field next to lengths.
+
+Exit codes: 0 ok, 1 file truncated or corrupt (output is still written), 2 usage or
+I/O error, 3 for `compare --strict` when the configs differ, or `encode` refusing a
+lossy conversion.
+
+## encode
+
+```
+splog encode <in|-> <out|-> [options]
+```
+
+| Option | Meaning |
+|---|---|
+| `--format raw\|csv` | default: csv for .csv/.tsv/.txt, raw otherwise |
+| `--type i32\|f32\|i16\|u16\|f64` | raw input type (little-endian) |
+| `--column NAME\|N`, `--time-column NAME\|N` | CSV columns (N is 1-based) |
+| `--time-unit s\|ms\|us\|ns`, `--no-time` | numeric (Unix) time column unit; disable time-column detection |
+| `--delimiter ,\|tab\|;`, `--header`, `--no-header` | override CSV detection |
+| `--decimal auto\|float` | auto: store decimals exactly as scaled int32 when they fit |
+| `--allow-lossy`, `--allow-missing` | accept value changes / NaN for missing values |
+| `--start ISO8601`, `--period 300s\|5min\|1h\|2.5ms\|360Hz` | time axis |
+| `--unit U`, `--name N` | metadata (23 / 63 bytes max) |
+| `--k K`, `--adaptive`, `--level L`, `--version 1..4`, `--quiet` | detector, zstd level, format version |
+
+## summary
+
+```
+splog summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N]
+                     [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a]
+```
+
+Main fields:
+
+- `series`: `source_type`, `stored_as`, `scale_exp`, `lossless`, and for lossy files
+  `lossy_count` and `max_abs_error`. Also `name`, `unit`, and `time_axis`. The time
+  axis holds `start`, `period_s`, `end`, `total_duration_s`, `irregular_intervals`,
+  and `time_jumps` as a list of `{index, time, jump_s}`.
+- Health: `status`, `valid_samples`, `expected_samples`, `a_crc_verified`,
+  `corrupt_blocks`.
+- `detector`: `k`, `adaptive`, `sigma0_raw`, `sigma0_approx` (in value units), `M`,
+  `L`, `step_rule`.
+- `global`: mainline min, max and mean. Also the exact positions
+  (`mainline_min_index`, `mainline_max_index`) and the run of identical values around
+  them (`mainline_min_run`, `mainline_max_run`).
+- `detected_anomalies`:
+  - `count`, `rate`, `max_run`, `events`.
+  - `abs_diff_from_block_mean` quantiles and `amplitude_sigma_hist`.
+  - `anomaly_rate_by_decile`, and the same rate with stuck values excluded.
+  - `anomaly_share_by_decile`.
+  - `stuck_value_candidates`, with the first and last index.
+  - `top_events`, each with start, duration, peak index, peak value and difference
+    from the block mean.
+- `step_candidates`: index, jump, level shift, and whether the step is persistent.
+- `notable_blocks`: blocks that stand out by anomaly count, mean or range. Each lists
+  its reasons and the positions of its min and max.
+
+## compare
+
+```
+splog compare <a> <b> [--strict] [--merge-gap n]
+```
+
+The output has:
+
+- `series` and health for both files.
+- `config_diff`: the detector settings, stored type and scale that differ.
+- `detected_anomalies`: counts, delta, rates and quantiles.
+- `stuck_values` and `delta_breakdown` (stuck values versus the rest).
+- `position_bias`: rates and shares by decile.
+- `changed_ranges`: 8-block windows where the counts differ significantly.
+- Mainline statistics and step counts.
+
+## zoom
+
+```
+splog zoom <file> (--start i --count n | --center i --window w) [--json | --csv]
+```
+
+The output contains rows `[index, value, is_anomaly]`. Float files add a `bits`
+column. With a time axis, the output adds `start_time`, `period_s` and `time_rule`,
+and `time_jump_in_range` when a recorded jump falls inside the range. Corrupt blocks
+inside the range are listed, and their rows are omitted.
+
+## decode
+
+```
+splog decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]
+```
+
+- `csv`: `index,value`, or `index,time,value` when the file has both a start time and
+  a period. Values match the source text: decimals keep their digits, and floats use
+  the shortest form that round-trips.
+- `raw`: the stored 4-byte values.
+- `raw-src`: the original binary type. i16, u16 and f64 inputs come back
+  byte-identical. A text source has no binary original, so `raw-src` refuses it.
+- In CSV, corrupt blocks are skipped and reported on stderr. Raw output stops at the
+  first corrupt block.
+
+## info
+
+```
+splog info <file>
+```
+
+Reads only the file header and prints its settings and series metadata. It does not
+verify the data; use `summary` for that.
