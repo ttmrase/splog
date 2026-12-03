@@ -33,6 +33,7 @@ jobs:
   build:
     needs: version
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -41,7 +42,13 @@ jobs:
             name: windows-x64
           - os: macos-latest
             name: macos-arm64
+            optional: true
+          - os: macos-15-intel
+            name: macos-x64
+            optional: true
     runs-on: ${{ matrix.os }}
+    # macOS runners are sometimes unavailable (capacity); the release still goes out without them.
+    continue-on-error: ${{ matrix.optional == true }}
     steps:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSPLOG_TESTS=OFF -DSPLOG_LEGACY=OFF
@@ -65,6 +72,8 @@ jobs:
 
   publish:
     needs: [version, build]
+    # Run even if an optional (macOS) build failed or was cancelled; Linux and Windows are checked below.
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -78,6 +87,7 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
         shell: bash
         run: |
+          ls dist/*linux-x64.tar.gz dist/*windows-x64.zip > /dev/null || { echo "Linux or Windows build missing"; exit 1; }
           (cd dist && sha256sum splog-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
           notes=".github/release-notes/$TAG.md"
           if [ -f "$notes" ]; then n=(--notes-file "$notes"); else n=(--generate-notes); fi
