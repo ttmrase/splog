@@ -29,7 +29,7 @@ Python の標準ライブラリだけを使う。ツールが扱うファイル�
 """
 import argparse, fnmatch, json, locale, os, shutil, subprocess, sys, time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
 MAX_ZOOM = 2000
 MAX_LIST = 500
@@ -105,9 +105,10 @@ def tool_defs(lang, files_enum=None, allow_write=False):
             "description": T(lang,
                 "Reads only the file header (instant, a few hundred tokens): format version, source type, unit, name, "
                 "time axis (start, period), detector settings, lossy-conversion record. Use it to see what a file is "
-                "before a summary. It does not check the blocks; health comes from splog_summary.",
+                "before a summary. Not needed when you call splog_summary, whose series holds the same information. "
+                "It does not check the blocks; health comes from splog_summary.",
                 "ファイルヘッダだけを読む（一瞬、数百トークン）。形式の版、元の型、単位、名前、時間軸（開始・周期）、"
-                "検出器の設定、値が変わる変換の記録が分かる。summary の前に中身を知りたいときに使う。"
+                "検出器の設定、値が変わる変換の記録が分かる。summary の前に中身を知りたいときに使う。summary を呼ぶなら要らない（summary の series に同じ情報がある）。"
                 "ブロックは検査しないので、健全性は splog_summary で見る。"),
             "inputSchema": {"type": "object", "properties": {"file": file_p}, "required": ["file"], "additionalProperties": False},
             "annotations": ro,
