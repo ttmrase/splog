@@ -138,6 +138,19 @@ check(s["global"]["blocks"] == 1, "one block")
 check(all(r == 0 for r in da["anomaly_rate_by_decile"][:9]) and da["anomaly_rate_by_decile"][9] > 0.003, f"rate by decile ({da['anomaly_rate_by_decile']})")
 check(abs(da["anomaly_share_by_decile"][9] - 1.0) < 1e-9, f"share by decile ({da['anomaly_share_by_decile']})")
 
+print("[7] slow fall and recovery: summary points to it (sustained_level), though the detector flags almost none of it")
+enc("drift.csv", "drift.splg")
+s = js("summary", w("drift.splg"))
+lo = s["global"].get("sustained_level", {}).get("lowest") or {}
+tw = T["drift.csv"]["window"]
+ov = min(lo.get("extent_end", 0), tw[1]) - max(lo.get("extent_start", 0), tw[0])
+check(ov > 0.6 * (tw[1] - tw[0]) and lo.get("extent_end", 0) - lo.get("extent_start", 0) < 3 * (tw[1] - tw[0]), f"lowest extent covers the fall ({lo})")
+check(tw[0] <= lo.get("start", -1) < tw[1] and abs(lo.get("median", 0) - 30) < 2, f"lowest window inside, median about 30 ({lo})")
+hi = s["global"]["sustained_level"].get("highest") or {}
+check(not (tw[0] <= hi.get("start", -1) < tw[1]), "highest is not in the fall")
+s = js("summary", w("gap.splg"))
+check(s["global"].get("sustained_level", {}).get("lowest", {}).get("start", -1) >= 2800, "after a gap with a lower level, lowest is after the gap")
+
 print(f"{checks} checks")
 print("result: all passed" if not fails else f"result: {fails} FAILED")
 sys.exit(1 if fails else 0)

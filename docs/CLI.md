@@ -69,7 +69,11 @@ Main fields:
   `L`, `step_rule`, `rules` (detector rules, 1 or 2).
 - `global`: mainline min, max and mean. Also the exact positions
   (`mainline_min_index`, `mainline_max_index`) and the run of identical values around
-  them (`mainline_min_run`, `mainline_max_run`).
+  them (`mainline_min_run`, `mainline_max_run`). `sustained_level`: the mainline
+  median per window of W points (W = points / 256, clamped to 16..4096), its typical
+  value, and the `lowest` / `highest` window with its `extent` (neighbouring windows
+  past halfway from typical to the extreme). Slow drifts that the spike / step detector
+  does not flag show up here. It always exists, so it is a place to look, not a finding.
 - `missing`: missing values (NaN). `count`, `runs`, and `missing_runs` (longest 20,
   in index order): `{start, end, length, start_time, duration_s, before, after,
   change}`. `before` / `after` are the mainline medians of up to 64 points just

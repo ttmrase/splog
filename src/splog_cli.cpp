@@ -223,6 +223,11 @@ struct Analysis {
   int64_t gmin_idx = -1, gmax_idx = -1;   // exact positions of the mainline min/max (found by decompressing only that block)
   uint64_t gmin_run[2] = {0, 0}, gmax_run[2] = {0, 0};   // run [start, end) containing that point where the same value continues (may cross blocks)
   double sigma_value = 0;             // sigma0 converted to value units (for reference)
+  // lowest / highest sustained level: the window of lvl_win points whose mainline median is lowest / highest,
+  // and the extent of the neighbouring windows that stay past halfway from the typical window median (no threshold to tune)
+  struct LevelExt { bool ok = false; uint64_t s = 0, e = 0, xs = 0, xe = 0; double med = NAN; };
+  LevelExt lvl_lo, lvl_hi;
+  uint64_t lvl_win = 0; double lvl_typ = NAN;
   // notable_blocks (selected) and the positions of their mainline min/max
   std::vector<std::vector<const char*>> why;
   std::vector<size_t> notable;
@@ -562,6 +567,52 @@ static double level_near(const Analysis& a, StreamDecoder& sd, const BlockIndex&
   return (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
+// Window medians: W = seen / 256 clamped to [16, 4096] points, over all finite values (the median ignores the few
+// anomalies). One sequential decode of the readable blocks. Windows with fewer than W / 2 finite points (gaps, damage)
+// are skipped. Needs at least 8 usable windows.
+static void sustained_levels(Analysis& a, StreamDecoder& sd, const BlockIndex&) {
+  const uint64_t W = std::min<uint64_t>(4096, std::max<uint64_t>(16, a.seen / 256));
+  if (a.seen < 8 * W) return;
+  struct Win { uint64_t s, e; double med; };
+  std::vector<Win> wins;
+  std::vector<double> v; v.reserve(W);
+  uint64_t cur = UINT64_MAX;
+  auto flush = [&]() {
+    if (cur != UINT64_MAX && v.size() * 2 >= W && (cur + 1) * W <= a.seen) {
+      std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+      wins.push_back({cur * W, (cur + 1) * W, v[v.size() / 2]});
+    }
+    v.clear();
+  };
+  sd.set_corrupt_handler(on_corrupt_noop, nullptr);
+  sd.decode_blocks([&](uint64_t base, const uint32_t* vals, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t w = (base + i) / W;
+      if (w != cur) { flush(); cur = w; }
+      double x = raw_value(vals[i], a.fi.dtype);
+      if (std::isfinite(x)) v.push_back(x);
+    }
+  });
+  flush();
+  if (wins.size() < 8) return;
+  std::vector<double> m; for (auto& w : wins) m.push_back(w.med);
+  std::nth_element(m.begin(), m.begin() + m.size() / 2, m.end());
+  const double typ = m[m.size() / 2];
+  a.lvl_win = W; a.lvl_typ = typ;
+  auto fill = [&](Analysis::LevelExt& L, bool low) {
+    size_t k = 0;
+    for (size_t i = 1; i < wins.size(); ++i) if (low ? wins[i].med < wins[k].med : wins[i].med > wins[k].med) k = i;
+    if (!(low ? wins[k].med < typ : wins[k].med > typ)) return;
+    const double half = 0.5 * (wins[k].med + typ);
+    auto past = [&](size_t i) { return low ? wins[i].med < half : wins[i].med > half; };
+    size_t i0 = k, i1 = k;
+    while (i0 > 0 && wins[i0 - 1].e == wins[i0].s && past(i0 - 1)) --i0;
+    while (i1 + 1 < wins.size() && wins[i1 + 1].s == wins[i1].e && past(i1 + 1)) ++i1;
+    L.ok = true; L.s = wins[k].s; L.e = wins[k].e; L.med = wins[k].med; L.xs = wins[i0].s; L.xe = wins[i1].e;
+  };
+  fill(a.lvl_lo, true); fill(a.lvl_hi, false);
+}
+
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
   const DType dt = a.fi.dtype;
   // 0. local levels around step candidates and missing runs (decompresses at most 2 x 64 points each)
@@ -576,6 +627,8 @@ static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const B
     a.miss[r].before = level_near(a, sd, idx, a.miss[r].start, true);
     a.miss[r].after = level_near(a, sd, idx, a.miss[r].end, false);
   }
+  // 0b. lowest / highest sustained level (window medians of the mainline; decompresses the readable data once)
+  sustained_levels(a, sd, idx);
   // 1. stuck-value candidates and their positions (scan B once more; a few ms for 10M points)
   auto sv = stuck_values(a, 5);
   for (auto& x : sv) { StuckInfo si{}; si.raw = x.raw; si.count = x.count; si.first = UINT64_MAX; a.stuck.push_back(si); }
@@ -778,6 +831,22 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
     put_run("mainline_min_run", a.gmin_idx, a.gmin_run);
     put_run("mainline_max_run", a.gmax_idx, a.gmax_run);
     o.raw(",\"mainline_mean\":"); o.num(gmean(a) * a.vt.mul);
+    // sustained levels: catches slow excursions (a drift down or up over many points) that the spike / step detector does not flag
+    if (a.lvl_win) {
+      o.f(",\"sustained_level\":{\"note\":\"median of the mainline per window of %" PRIu64 " points; extent = neighbouring windows past halfway from typical to the extreme. Check these ranges with zoom\",\"window\":%" PRIu64 ",\"typical\":", a.lvl_win, a.lvl_win);
+      put_level(o, a, a.lvl_typ);
+      auto put_ext = [&](const char* k, const Analysis::LevelExt& L) {
+        o.f(",\"%s\":", k);
+        if (!L.ok) { o.raw("null"); return; }
+        o.f("{\"start\":%" PRIu64 ",\"end\":%" PRIu64 ",\"median\":", L.s, L.e); put_level(o, a, L.med);
+        a.ta.put(o, "start_time", L.s);
+        o.f(",\"extent_start\":%" PRIu64 ",\"extent_end\":%" PRIu64 ",\"extent_length\":%" PRIu64, L.xs, L.xe, L.xe - L.xs);
+        a.ta.put(o, "extent_start_time", L.xs); a.ta.put_dur(o, "extent_duration_s", L.xe - L.xs);
+        o.raw("}");
+      };
+      put_ext("lowest", a.lvl_lo); put_ext("highest", a.lvl_hi);
+      o.raw("}");
+    }
   }
   o.raw("}");
   put_missing(o, a);

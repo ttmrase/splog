@@ -15,6 +15,8 @@ Files (CSV "time,value", 15-minute rows unless noted; truth.json lists what each
   step_short_gap.csv step_short.csv with one empty value (float32 path).                                  [problem 3]
   leading_gap.csv    daily.csv with the first 300 values empty.                                           [problem 4]
   late_spikes.csv    3,000 rows of a flat noisy level with 12 spikes, all in the last tenth.              [problem 6]
+  drift.csv          20,000 rows (5-minute) around 90, a slow fall to 30 over rows 15000-15400, flat to 15700, back
+                     within 10 rows (like the NAB machine-temperature failure). The detector flags almost none of it. [v0.2 regression]
 """
 import datetime as dt
 import json
@@ -88,6 +90,18 @@ for i in LATE:
     late[i] += 15
 write("late_spikes.csv", late)
 truth["late_spikes.csv"] = {"spikes": LATE}
+
+# ---- slow fall and recovery (sustained level)
+rnd = random.Random(5)
+drift = []
+for i in range(20000):
+    lv = 90.0 + 4.0 * math.sin(2 * math.pi * i / 288)
+    if 15000 <= i < 15400: lv = lv + (30.0 - lv) * (i - 15000) / 400
+    elif 15400 <= i < 15700: lv = 30.0
+    elif 15700 <= i < 15710: lv = 30.0 + (lv - 30.0) * (i - 15700) / 10
+    drift.append(lv + rnd.gauss(0, 0.7))
+write("drift.csv", drift, minutes=5)
+truth["drift.csv"] = {"window": [15000, 15710]}
 
 with open(os.path.join(out, "truth.json"), "w") as f:
     json.dump(truth, f, indent=1)
