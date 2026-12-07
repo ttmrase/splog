@@ -9,6 +9,7 @@
 //   - 時刻（ISO 8601 / Unix 時刻）の読み書き、周期（"300s", "360Hz" など）の読み書き
 // 外部ライブラリや OS 固有の関数（strptime, timegm など）は使わない（Windows/Linux/macOS で同じ結果）。
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -88,13 +89,24 @@ inline std::string scaled_int_str(int64_t raw, int sc) {
   return s;
 }
 // shortest representation of a float (fewest significant digits that round-trip)
+// Plain notation (10, 1500, 0.0000001) when the decimal exponent is in [-7, 16]; otherwise %g's exponent form (1e+30).
 inline std::string shortest_float(float f) {
-  char b[48];
-  for (int p = 1; p <= 9; ++p) {
+  char b[64];
+  int p = 1;
+  for (; p <= 9; ++p) {
     std::snprintf(b, sizeof b, "%.*g", p, static_cast<double>(f));
-    if (std::strtof(b, nullptr) == f) return b;
+    if (std::strtof(b, nullptr) == f) break;
   }
-  std::snprintf(b, sizeof b, "%.9g", static_cast<double>(f));
+  if (p > 9) { p = 9; std::snprintf(b, sizeof b, "%.9g", static_cast<double>(f)); }
+  const char* e = std::strchr(b, 'e');
+  if (e) {
+    const int ex = std::atoi(e + 1);
+    if (ex >= -7 && ex <= 16) {
+      char c[64];
+      std::snprintf(c, sizeof c, "%.*f", std::max(0, p - 1 - ex), static_cast<double>(f));
+      if (std::strtof(c, nullptr) == f) return c;
+    }
+  }
   return b;
 }
 

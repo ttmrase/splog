@@ -29,7 +29,7 @@ Python の標準ライブラリだけを使う。ツールが扱うファイル�
 """
 import argparse, fnmatch, json, locale, os, shutil, subprocess, sys, time
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
 MAX_ZOOM = 2000
 MAX_LIST = 500
@@ -124,6 +124,8 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "global (mainline min/max/mean; mainline_min_index / mainline_max_index are the exact index where that value first appears "
                 "in the mainline; mainline_min_run / mainline_max_run are the run [start, end) and length containing that point where the same "
                 "value continues — a large length is the dropout or stuck run itself), "
+                "missing (NaN points: count, missing_runs [start, end) with before / after = mainline median just before / after the run "
+                "and change = after - before; missing points are not anomalies), "
                 "detected_anomalies: count and rate (overall anomaly rate), anomaly_rate_by_decile (anomaly rate of each tenth of the file = "
                 "anomalies in the part / points in the part; use this for increases and decreases), "
                 "anomaly_rate_by_decile_excluding_stuck (the same rate without points whose value is a stuck-value candidate; use this for "
@@ -133,7 +135,7 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "top_events (events with the largest |difference| from the block mean, excluding stuck-value events; the number excluded is "
                 "top_events_excluded_stuck_events). "
                 "step_candidates: index is the first point of the new level, jump = value[index] - value[index-1] (not the value at index), "
-                "level_shift = difference of the neighbouring block means, persistent = the level really changed. "
+                "level_shift = level_after - level_before (mainline medians of the 64 points from the step on / before it), persistent = the level really changed. "
                 "notable_blocks: notable blocks with reasons (step-only blocks are left out because they duplicate step_candidates); "
                 "range_* / mean_* blocks carry min_index / max_index (first mainline point in that block with the min / max value). "
                 "With a time axis, positions also carry *_time (ISO 8601) and lengths duration_s. "
@@ -142,12 +144,13 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "返り値（JSON）: status / valid_samples / expected_samples / corrupt_blocks（健全性）、detector（検出器の設定）、"
                 "series（元の型・単位・名前・時間軸 time_axis。値はその単位での実際の値）、"
                 "global（本線の min/max/mean。mainline_min_index / mainline_max_index はその値が本線で最初に現れる点の正確な index。mainline_min_run / mainline_max_run はその点を含み同じ値がそのまま続く区間 [start, end) と length で、length が大きければドロップアウトや張り付きの区間そのもの）、"
+                "missing（欠損 = NaN の点。count と missing_runs [start, end)。before / after は区間の直前 / 直後の本線の中央値、change = after − before。欠損は異常に数えない）、"
                 "detected_anomalies: count と rate（全体の異常率）、anomaly_rate_by_decile（全体を 10 等分した各区間の異常率 = 区間の異常件数 ÷ 区間の点数。区間ごとの増減はこれで見る）、"
                 "anomaly_rate_by_decile_excluding_stuck（同じ異常率から張り付き候補の値の点を除いたもの。スパイクなど張り付き以外の異常の増減はこれで見る）、"
                 "anomaly_share_by_decile（全異常のうち各区間に入る割合。合計 1 で、異常率ではない）、"
                 "stuck_value_candidates（何度も現れる同じ値。count、first_index / last_index、count_by_decile = 10 分位ごとの件数、also_mainline_min_or_max = 本線の min/max にも出ている）、"
                 "top_events（張り付き候補の値の事象を除いた、ブロック平均からの |差| が大きい事象。除いた数は top_events_excluded_stuck_events）。"
-                "step_candidates: index は新しい水準の最初の点、jump = value[index] − value[index−1]（index の点の値そのものではない）、level_shift = 前後のブロックの平均の差、persistent = 水準が本当に変わった。"
+                "step_candidates: index は新しい水準の最初の点、jump = value[index] − value[index−1]（index の点の値そのものではない）、level_shift = level_after − level_before（ステップから後 / 直前の 64 点の本線の中央値の差）、persistent = 水準が本当に変わった。"
                 "notable_blocks: 理由付きの目立つブロック（step だけのブロックは step_candidates と重複するので出ない）。range_* / mean_* のブロックには min_index / max_index（そのブロックの本線で min / max の値が最初に現れる点）が付く。"
                 "時間軸があれば、位置に *_time（ISO 8601）、長さに duration_s が付く。"
                 "まず最初にこれを呼ぶ。"),

@@ -217,6 +217,7 @@ struct FileInfo {
   uint8_t M = 0, L = 0, hist = 0, warm = 0;
   int level = 0;
   double k = 0, sigma0 = 0, step_rule = 0;
+  int det_ver = 1;       // detector rules: 1 = v0.1 (float32 compared as order-preserving integers), 2 = v0.2 (see SepConfig)
   bool has_meta = false;
   SeriesMeta meta{};
 };
@@ -246,6 +247,7 @@ inline bool parse_file_header(const uint8_t* h, FileInfo& fi) {
     fi.M = h[7]; fi.L = h[12]; fi.hist = h[13]; fi.warm = h[14];
     fi.level = static_cast<int8_t>(h[15]);
     std::memcpy(&fi.k, h + 16, 8); std::memcpy(&fi.sigma0, h + 24, 8); std::memcpy(&fi.step_rule, h + 32, 8);
+    fi.det_ver = h[40] >= 2 ? h[40] : 1;   // byte 40 was 0 before v0.2
   }
   if (fi.version == 4) {
     SeriesMeta& m = fi.meta;
@@ -329,6 +331,13 @@ struct SepConfig {
   bool adaptive = false;   // false: delta = k * sigma0 (default, for sensors) / true: delta = k * EWMA (for spectra, Poisson noise)
   double k = 8.0;
   double sigma0 = 0.0;     // if > 0, skip the estimate (no wait for the first 64 points)
+  // Detector rules. 2 (default): float32 values are compared as numbers (sigma0 is then in value units), and
+  // non-finite values (NaN = missing, +-Inf) always go to B without touching the mainline history; the mainline
+  // restarts at the next finite point. 1: v0.1 rules (float32 compared as order-preserving integers).
+  // For int32 both rules give the same result.
+  int det_ver = 2;
+  double quantum = 0.0;    // float32 with det_ver 2: value resolution (e.g. 0.01 for decimals with 2 digits); lower bound for sigma0.
+                           // 0 = unknown (estimated from the leading points)
 };
 
 // One-pass detector with a fixed look-ahead. Sink has a(index, raw) and b(index, raw).
@@ -339,6 +348,8 @@ class Separator {
  public:
   void init(const SepConfig& c) {
     cfg_ = c;
+    vs_ = c.dtype == DType::F32 && c.det_ver >= 2;
+    reset_next_ = false;
     nwarm_ = 0; nin_ = 0; i_ = 0; nstep_ = 0; nsig_ = 0;
     warmed_ = c.sigma0 > 0;
     sigma0_ = warmed_ ? c.sigma0 : 1.0;
@@ -364,6 +375,7 @@ class Separator {
  private:
   void start(Sink& s) {
     // sigma0 from the MAD of the second differences of the leading points (same formula and order of operations as the Python version)
+    if (vs_) { start_values(s); return; }
     int nd = static_cast<int>(nwarm_) - 2;
     if (nd > 0) {
       double d2[kWarm], ad[kWarm];
@@ -384,12 +396,58 @@ class Separator {
     warmed_ = true;
     for (uint32_t j = 0; j < nwarm_; ++j) feed(warm_[j], s);
   }
+  // det_ver 2, float32: the same estimate in value units, using only triples of finite points.
+  // Lower bound: quantum if given, else the smallest non-zero step between finite leading points,
+  // else 2^-20 of the typical magnitude.
+  void start_values(Sink& s) {
+    double d2[kWarm], ad[kWarm];
+    int nd = 0;
+    double minstep = INFINITY, mag = 0;
+    int nmag = 0;
+    for (uint32_t j = 0; j < nwarm_; ++j) {
+      const double a = dv(warm_[j]);
+      if (!std::isfinite(a)) continue;
+      mag += std::fabs(a); ++nmag;
+      if (j + 1 < nwarm_) {
+        const double b = dv(warm_[j + 1]);
+        if (std::isfinite(b) && b != a) minstep = std::min(minstep, std::fabs(b - a));
+        if (j + 2 < nwarm_) {
+          const double c = dv(warm_[j + 2]);
+          if (std::isfinite(b) && std::isfinite(c)) d2[nd++] = (c - b) - (b - a);
+        }
+      }
+    }
+    double floor = cfg_.quantum > 0 ? cfg_.quantum
+                 : std::isfinite(minstep) ? minstep
+                 : std::ldexp(nmag ? std::max(mag / nmag, 1e-30) : 1.0, -20);
+    double s0 = 0;
+    if (nd > 0) {
+      double med = median(d2, nd);
+      for (int j = 0; j < nd; ++j) ad[j] = std::fabs(d2[j] - med);
+      s0 = 1.4826 * median(ad, nd) / std::sqrt(6.0);
+    }
+    sigma0_ = s0 > floor ? s0 : floor;
+    ewma_ = sigma0_ * 0.8;
+    dfixed_ = cfg_.k * sigma0_;
+    warmed_ = true;
+    for (uint32_t j = 0; j < nwarm_; ++j) feed(warm_[j], s);
+  }
   static double median(double* a, int n) {
     std::sort(a, a + n);
     return (n & 1) ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]);
   }
   double dom(uint32_t raw) const { return static_cast<double>(to_dom(raw, cfg_.dtype)); }
-  int64_t domi(uint32_t raw) const { return static_cast<int64_t>(to_dom(raw, cfg_.dtype)); }
+  // the quantity the detector compares: the value itself (det_ver 2, float32) or the order-preserving integer
+  // (int32: same differences as the value; exactly representable in a double)
+  double dv(uint32_t raw) const {
+    if (vs_) { float f; std::memcpy(&f, &raw, 4); return static_cast<double>(f); }
+    return static_cast<double>(to_dom(raw, cfg_.dtype));
+  }
+  bool nonfinite(uint32_t raw) const { return vs_ && (raw & 0x7F800000u) == 0x7F800000u; }
+  uint32_t to_raw(double v) const {   // detector quantity -> raw (for the step reference)
+    if (vs_) { float f = static_cast<float>(v); uint32_t r; std::memcpy(&r, &f, 4); return r; }
+    return from_dom(static_cast<uint32_t>(static_cast<int64_t>(std::llround(v))), cfg_.dtype);
+  }
   uint32_t at(uint64_t j) const { return ring_[j & (kRing - 1)]; }
 
   void feed(uint32_t raw, Sink& s) {
@@ -402,13 +460,14 @@ class Separator {
   }
   // Handles inline only the common case "goes straight onto the mainline" (same decision as decide)
   inline bool fast_accept(Sink& s) {
+    if (reset_next_) return false;
     const uint32_t raw = at(i_);
-    const int64_t v = domi(raw);
+    const double v = dv(raw);
     const int64_t gap = static_cast<int64_t>(i_) - i1_;
     const double p = v1d_ + static_cast<double>(gap) * slope_;
-    const double r = std::fabs(static_cast<double>(v) - p);
+    const double r = std::fabs(v - p);
     const double D = dcur();
-    if (!(r <= (gap == 1 ? D : tol(D, gap)))) return false;   // tol(D,1) == D (D*1.0)
+    if (!(r <= (gap == 1 ? D : tol(D, gap)))) return false;   // NaN fails here too   // tol(D,1) == D (D*1.0)
     hpush(static_cast<int64_t>(i_), v);
     if (cfg_.adaptive) ewma_ += (1.0 / 64) * (std::min(r, 4 * D) - ewma_);
     s.a(i_, raw);
@@ -419,22 +478,23 @@ class Separator {
   // The mainline history is a ring of 4 points. Extrapolation uses only the oldest (i0,v0) and newest (i1,v1),
   // so the slope is computed once when the history changes and cached (same operations and rounding as the Python version).
   void hrecalc() {
-    int64_t i0 = hidx_[hpos_], v0 = hval_[hpos_];
+    int64_t i0 = hidx_[hpos_];
+    double v0 = hval_[hpos_];
     int last = (hpos_ + kHist - 1) & (kHist - 1);
     i1_ = hidx_[last];
-    int64_t v1 = hval_[last];
-    slope_ = (i1_ != i0) ? static_cast<double>(v1 - v0) / static_cast<double>(i1_ - i0) : 0.0;
-    v1d_ = static_cast<double>(v1);
+    double v1 = hval_[last];
+    slope_ = (i1_ != i0) ? (v1 - v0) / static_cast<double>(i1_ - i0) : 0.0;
+    v1d_ = v1;
   }
-  void hpush(int64_t j, int64_t v) {
+  void hpush(int64_t j, double v) {
     hidx_[hpos_] = j; hval_[hpos_] = v;
     hpos_ = (hpos_ + 1) & (kHist - 1);
     hrecalc();
   }
-  void hreset(int64_t j, int64_t v) {
+  void hreset(int64_t j, double v) {
     for (int t = 0; t < kHist; ++t) { hidx_[t] = j; hval_[t] = v; }
     hpos_ = 0;
-    i1_ = j; slope_ = 0.0; v1d_ = static_cast<double>(v);
+    i1_ = j; slope_ = 0.0; v1d_ = v;
   }
   // extrapolated value at position j and the number of points elapsed (including those skipped by a spike)
   double pred(int64_t j, int64_t& gap) const {
@@ -447,10 +507,17 @@ class Separator {
   void decide(Sink& s) {
     const int64_t i = static_cast<int64_t>(i_);
     const uint32_t raw = at(i_);
-    const int64_t v = domi(raw);
-    if (i == 0) {                                    // the first point always goes to the mainline
-      hreset(0, v);
-      hpush(0, v);
+    if (nonfinite(raw)) {                            // det_ver 2: missing / infinite -> B; the history is kept
+      s.b(i_, raw);
+      ++i_;
+      reset_next_ = true;
+      return;
+    }
+    const double v = dv(raw);
+    if (i == 0 || reset_next_) {                     // the first point (and the first finite point after non-finite ones) goes to the mainline
+      reset_next_ = false;
+      hreset(i, v);
+      hpush(i, v);
       if (cfg_.adaptive) ewma_ += (1.0 / 64) * (0.0 - ewma_);
       s.a(i_, raw);
       ++i_;
@@ -459,7 +526,7 @@ class Separator {
     const double D = dcur();
     int64_t gap;
     double p = pred(i, gap);
-    double r = std::fabs(static_cast<double>(v) - p);
+    double r = std::fabs(v - p);
     if (r <= tol(D, gap)) {
       hpush(i, v);
       if (cfg_.adaptive) ewma_ += (1.0 / 64) * (std::min(r, 4 * D) - ewma_);
@@ -474,7 +541,7 @@ class Separator {
       for (int t = 0; t < kL; ++t) {
         int64_t j = i + m + t, g;
         double pj = pred(j, g);
-        if (std::fabs(static_cast<double>(domi(at(j))) - pj) > tol(D, g)) { ok = false; break; }
+        if (!(std::fabs(dv(at(j)) - pj) <= tol(D, g))) { ok = false; break; }   // a non-finite point never confirms a return
       }
       if (ok) { spike = m; break; }
     }
@@ -482,7 +549,7 @@ class Separator {
       for (int t = 0; t < spike; ++t) s.b(i_ + t, at(i_ + t));
       for (int t = 0; t < kL; ++t) {                 // the L points that confirmed the return go straight to the mainline
         uint64_t j = i_ + spike + t;
-        hpush(static_cast<int64_t>(j), domi(at(j)));
+        hpush(static_cast<int64_t>(j), dv(at(j)));
         s.a(j, at(j));
       }
       i_ += spike + kL;
@@ -490,17 +557,17 @@ class Separator {
       // Significant step (does not affect the B decision; for statistics and the summary):
       //   the new level holds over the next L points (within tolerance of a zero-slope extrapolation) and the jump is >= kStepRule * delta
       double mh = 0;
-      for (int t = 0; t < kHist; ++t) mh += static_cast<double>(hval_[t]);
+      for (int t = 0; t < kHist; ++t) mh += hval_[t];
       mh /= kHist;
-      bool sig = std::fabs(static_cast<double>(v) - mh) >= kStepRule * D;
+      bool sig = std::fabs(v - mh) >= kStepRule * D;
       for (int t = 1; t <= kL && sig; ++t) {
         if (static_cast<uint64_t>(i + t) >= nin_) { sig = false; break; }
-        if (std::fabs(static_cast<double>(domi(at(i + t))) - static_cast<double>(v)) > tol(D, t)) sig = false;
+        if (!(std::fabs(dv(at(i + t)) - v) <= tol(D, t))) sig = false;
       }
       if (sig) {
         ++nsig_;
         if constexpr (has_step_hook<Sink>::value) {
-          uint32_t ref = from_dom(static_cast<uint32_t>(static_cast<int64_t>(std::llround(mh))), cfg_.dtype);
+          uint32_t ref = to_raw(mh);
           s.step(i_, raw, ref);
         }
       }
@@ -514,10 +581,11 @@ class Separator {
   SepConfig cfg_{};
   uint32_t warm_[kWarm]{};
   uint32_t nwarm_ = 0;
-  bool warmed_ = false;
+  bool warmed_ = false, vs_ = false, reset_next_ = false;
   uint32_t ring_[kRing]{};
   uint64_t nin_ = 0, i_ = 0, nstep_ = 0, nsig_ = 0;
-  int64_t hidx_[kHist]{}, hval_[kHist]{};
+  int64_t hidx_[kHist]{};
+  double hval_[kHist]{};
   int hpos_ = 0;
   int64_t i1_ = 0;
   double slope_ = 0.0, v1d_ = 0.0;
@@ -649,6 +717,7 @@ class Encoder {
     h[15] = static_cast<uint8_t>(static_cast<int8_t>(cfg_.level));
     double k = cfg_.sep.k, s0 = cfg_.separate ? sep_.sigma0() : 0.0, rule = kStepRule;
     std::memcpy(h + 16, &k, 8); std::memcpy(h + 24, &s0, 8); std::memcpy(h + 32, &rule, 8);
+    h[40] = static_cast<uint8_t>(cfg_.sep.det_ver >= 2 ? cfg_.sep.det_ver : 0);
     if (ver_ == 3) {
       put_u32(h + 44, crc32c(0, h, 44));
       return out(h, kFileHeaderV3);

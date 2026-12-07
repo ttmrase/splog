@@ -118,7 +118,7 @@ static void put_value(Out& o, uint32_t raw, const VT& vt) {
   o.raw("{\"value\":");
   if (std::isnan(x)) o.raw("\"NaN\"");
   else if (std::isinf(x)) o.raw(x > 0 ? "\"Inf\"" : "\"-Inf\"");
-  else o.f("%.9g", static_cast<double>(x));
+  else o.raw(splog_io::shortest_float(x).c_str());   // shortest form that reads back to the same float32 (same as decode)
   o.f(",\"bits\":\"0x%08x\"}", raw);
 }
 static bool finite_raw(uint32_t raw, DType t) {
@@ -131,6 +131,12 @@ static double ulp_near(double v, DType t) {
   if (t == DType::I32) return 1.0;
   float x = static_cast<float>(std::isfinite(v) ? std::fabs(v) : 1.0);
   return static_cast<double>(std::nextafter(x, INFINITY) - x);
+}
+
+// sigma0 is in value units for float32 files with the v0.2 rules (det_ver 2), and in units of the order-preserving map otherwise
+static double sigma_unit(const FileInfo& fi, double v) {
+  if (fi.dtype == DType::F32 && fi.det_ver >= 2) return 1.0;
+  return ulp_near(v, fi.dtype);
 }
 
 // Time axis (version 4). Time of point i = start + i x period
@@ -175,7 +181,11 @@ struct CorruptRec { uint64_t block, start; int64_t end; Fail reason; };
 struct BlkRec {
   uint64_t base; uint32_t n, nb; bool stats;
   uint32_t min_raw, max_raw, nsteps, step_pos; double mean; float step_delta;
+  uint32_t nmiss = 0;                         // missing points (NaN) among the nb B points
+  double lvl_before = NAN, lvl_after = NAN;   // mainline medians just before / from the step (filled by post_analyze)
+  uint32_t anom() const { return nb - nmiss; }   // anomalies proper (B points that are not missing)
 };
+struct MissRun { uint64_t start, end; double before = NAN, after = NAN; };   // run of missing points (NaN) [start, end)
 struct Event {   // a cluster of anomalies (joined when gap <= merge_gap)
   uint64_t start, end, peak_idx; uint32_t peak_raw; double dev;   // dev = peak value - mainline mean of that block
 };
@@ -197,6 +207,9 @@ struct Analysis {
   std::vector<BlkRec> blocks;
   // anomalies
   uint64_t nB = 0, max_run = 0, nclusters = 0, nonfinite = 0, zero = 0;
+  uint64_t nmiss = 0;                 // missing points (NaN). Not anomalies: excluded from count, rate, events and statistics
+  std::vector<MissRun> miss;          // runs of missing points
+  std::vector<uint64_t> bpos;         // positions of the anomalies (for the deciles)
   std::vector<Event> events;          // all events
   std::vector<Event> top;             // top events by |dev|, excluding stuck values (all of them with --all-events)
   uint64_t stuck_events = 0;          // events whose peak is a stuck-value candidate (excluded from top)
@@ -261,6 +274,7 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
             const double mean = h.has_stats ? h.mean : NAN;
             const uint32_t na = h.n - h.nb;
             a.blocks.push_back({base, h.n, h.nb, h.has_stats, h.min_raw, h.max_raw, h.nsteps, h.step_pos, h.mean, h.step_delta});
+            BlkRec& cb = a.blocks.back();
             if (h.has_stats && na > 0) {
               a.stats = true;
               if (std::isfinite(h.mean)) { a.wsum += h.mean * na; a.nA += na; }
@@ -273,11 +287,18 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
             }
             for (auto& p : pend) {
               const uint64_t i = p.first; const uint32_t raw = p.second;
+              if (!finite_raw(raw, dt)) ++a.nonfinite;
+              if (dt == DType::F32 && (raw & 0x7F800000u) == 0x7F800000u && (raw & 0x007FFFFFu)) {   // NaN = missing
+                ++a.nmiss; ++cb.nmiss;
+                if (!a.miss.empty() && a.miss.back().end == i) a.miss.back().end = i + 1;
+                else a.miss.push_back({i, i + 1});
+                continue;
+              }
               ++a.nB;
+              a.bpos.push_back(i);
               ++a.freq[raw];
               if (raw == 0 || (dt == DType::F32 && raw == 0x80000000u)) ++a.zero;
               double v = raw_value(raw, dt);
-              if (!finite_raw(raw, dt)) ++a.nonfinite;
               double dev = v - mean;
               a.absdev.push_back(std::isfinite(dev) ? static_cast<float>(std::fabs(dev)) : NAN);
               run = (last != UINT64_MAX && i == last + 1) ? run + 1 : 1;
@@ -308,7 +329,7 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
   }
   // sigma0 in value units (for reference). For int32, 1 LSB = 1
   double gmean = a.nA ? a.wsum / a.nA : NAN;
-  a.sigma_value = a.fi.sigma0 * ulp_near(gmean, dt);
+  a.sigma_value = a.fi.sigma0 * sigma_unit(a.fi, gmean);
   for (float d : a.absdev) {
     if (!std::isfinite(d) || a.sigma_value <= 0) { ++a.hist_sigma[4]; continue; }
     double z = d / a.sigma_value;
@@ -338,21 +359,19 @@ static Quant quantiles(const Analysis& a) {
   q.p50 = quantile(v, 0.5); q.p90 = quantile(v, 0.9); q.p99 = quantile(v, 0.99);
   return q;
 }
-// Splits the whole range with known positions [0, seen) into 10 equal parts and counts anomalies and correctly read points in each.
-// Points within a block are assumed uniform and apportioned (assumes a 4,096-point block << 1/10 of the whole).
+// Splits the whole range with known positions [0, seen) into 10 equal parts and counts, in each, the anomalies (at their real
+// positions) and the correctly read points that are not missing.
 static void decile_counts(const Analysis& a, double cnt[10], double pts[10]) {
   for (int k = 0; k < 10; ++k) cnt[k] = pts[k] = 0;
   const uint64_t tot = a.seen;
   if (!tot) return;
-  for (auto& b : a.blocks) {
-    uint64_t lo = b.base, hi = b.base + b.n;
-    for (int k = 0; k < 10; ++k) {
-      uint64_t s = tot * k / 10, e = tot * (k + 1) / 10;
-      uint64_t ov = std::min(hi, e) > std::max(lo, s) ? std::min(hi, e) - std::max(lo, s) : 0;
-      cnt[k] += double(b.nb) * ov / b.n;
-      pts[k] += double(ov);
-    }
-  }
+  auto overlap = [&](uint64_t lo, uint64_t hi, int k) {
+    uint64_t s = tot * k / 10, e = tot * (k + 1) / 10;
+    return std::min(hi, e) > std::max(lo, s) ? std::min(hi, e) - std::max(lo, s) : 0;
+  };
+  for (auto& b : a.blocks) for (int k = 0; k < 10; ++k) pts[k] += double(overlap(b.base, b.base + b.n, k));
+  for (auto& m : a.miss) for (int k = 0; k < 10; ++k) pts[k] -= double(overlap(m.start, m.end, k));
+  for (uint64_t i : a.bpos) cnt[std::min<uint64_t>(9, i * 10 / tot)] += 1;
 }
 static std::vector<double> deciles(const Analysis& a) {   // share of all anomalies that falls in each part
   double c[10], p[10];
@@ -399,6 +418,7 @@ static void put_detector(Out& o, const Analysis& a) {
   o.raw(",\"sigma0_approx\":"); o.num(a.sigma_value * a.vt.mul);
   o.f(",\"sigma0_given\":%s,\"M\":%u,\"L\":%u,\"step_rule\":", fi.sigma0_given ? "true" : "false", fi.M, fi.L); o.num(fi.step_rule);
   o.raw(",\"zstd_level\":"); o.f("%d", fi.level);
+  o.f(",\"rules\":%d", fi.det_ver);
   o.raw("}");
 }
 static void put_corrupt(Out& o, const Analysis& a) {
@@ -438,7 +458,8 @@ static void put_block(Out& o, const BlkRec& b, const Analysis& a, const std::vec
   const DType dt = a.vt.dt;
   o.f("{\"block\":%" PRIu64 ",\"start\":%" PRIu64 ",\"end\":%" PRIu64, b.base / kBlock, b.base, b.base + b.n);
   a.ta.put(o, "start_time", b.base);
-  o.f(",\"anomalies\":%u", b.nb);
+  o.f(",\"anomalies\":%u", b.anom());
+  if (b.nmiss) o.f(",\"missing\":%u", b.nmiss);
   if (b.stats && b.n > b.nb) {
     o.raw(",\"mean\":"); o.num(b.mean * a.vt.mul);
     o.raw(",\"min\":"); put_value(o, b.min_raw, a.vt);
@@ -462,8 +483,10 @@ static std::vector<StepC> step_list(const Analysis& a) {
   for (size_t i = 0; i < B.size(); ++i) {
     if (!B[i].stats || !B[i].nsteps) continue;
     double sh = NAN;
-    // only when the neighbouring blocks are contiguous (no corrupt block in between)
-    if (i > 0 && i + 1 < B.size() && mean_ok(i - 1) && mean_ok(i + 1) && B[i - 1].base + B[i - 1].n == B[i].base && B[i].base + B[i].n == B[i + 1].base)
+    // level_shift = median of the mainline from the step on - median just before it (kLevelWin points each side).
+    // Fallback (levels unavailable): mean of the next block - mean of the previous block, when both are contiguous.
+    if (std::isfinite(B[i].lvl_before) && std::isfinite(B[i].lvl_after)) sh = B[i].lvl_after - B[i].lvl_before;
+    else if (i > 0 && i + 1 < B.size() && mean_ok(i - 1) && mean_ok(i + 1) && B[i - 1].base + B[i - 1].n == B[i].base && B[i].base + B[i].n == B[i + 1].base)
       sh = B[i + 1].mean - B[i - 1].mean;
     bool pers = std::isfinite(sh) && std::fabs(sh) >= 0.5 * std::fabs(B[i].step_delta) && (sh > 0) == (B[i].step_delta > 0);
     v.push_back({B[i].base + B[i].step_pos, i, B[i].step_delta, sh, pers, B[i].nsteps});
@@ -518,8 +541,41 @@ static void run_extent(Analysis& a, StreamDecoder& sd, const BlockIndex& idx, ui
 }
 static void select_notable(Analysis& a, const Opt& opt);
 
+// Median of the finite mainline values in [at - kLevelWin, at) (before) or [at, at + kLevelWin) (after). NaN if none or unreadable.
+constexpr uint64_t kLevelWin = 64;
+static double level_near(const Analysis& a, StreamDecoder& sd, const BlockIndex& idx, uint64_t at, bool before) {
+  static uint32_t buf[kLevelWin];
+  static uint8_t isb[kLevelWin];
+  uint64_t lo = before ? (at > kLevelWin ? at - kLevelWin : 0) : at;
+  uint64_t hi = before ? at : std::min<uint64_t>(at + kLevelWin, a.seen);
+  if (hi <= lo) return NAN;
+  size_t got = sd.decode_range(lo, static_cast<size_t>(hi - lo), buf, &idx, isb);
+  if (got == SIZE_MAX) return NAN;
+  double v[kLevelWin]; size_t n = 0;
+  for (size_t i = 0; i < got; ++i) {
+    if (isb[i]) continue;
+    double x = raw_value(buf[i], a.fi.dtype);
+    if (std::isfinite(x)) v[n++] = x;
+  }
+  if (!n) return NAN;
+  std::sort(v, v + n);
+  return (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
   const DType dt = a.fi.dtype;
+  // 0. local levels around step candidates and missing runs (decompresses at most 2 x 64 points each)
+  sd.set_corrupt_handler(on_corrupt_noop, nullptr);
+  for (auto& b : a.blocks) {
+    if (!b.stats || !b.nsteps || b.step_pos >= b.n) continue;
+    const uint64_t at = b.base + b.step_pos;
+    b.lvl_before = level_near(a, sd, idx, at, true);
+    b.lvl_after = level_near(a, sd, idx, at, false);
+  }
+  for (size_t r = 0; r < a.miss.size() && r < 1000; ++r) {
+    a.miss[r].before = level_near(a, sd, idx, a.miss[r].start, true);
+    a.miss[r].after = level_near(a, sd, idx, a.miss[r].end, false);
+  }
   // 1. stuck-value candidates and their positions (scan B once more; a few ms for 10M points)
   auto sv = stuck_values(a, 5);
   for (auto& x : sv) { StuckInfo si{}; si.raw = x.raw; si.count = x.count; si.first = UINT64_MAX; a.stuck.push_back(si); }
@@ -569,8 +625,8 @@ static void select_notable(Analysis& a, const Opt& opt) {
     for (auto& st : step_list(a)) if (st.persistent) why[st.blk].push_back("step");
     // top by B count
     std::vector<size_t> ord;
-    for (size_t i = 0; i < nb; ++i) if (a.blocks[i].nb) ord.push_back(i);
-    std::sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return a.blocks[x].nb != a.blocks[y].nb ? a.blocks[x].nb > a.blocks[y].nb : x < y; });
+    for (size_t i = 0; i < nb; ++i) if (a.blocks[i].anom()) ord.push_back(i);
+    std::sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return a.blocks[x].anom() != a.blocks[y].anom() ? a.blocks[x].anom() > a.blocks[y].anom() : x < y; });
     for (size_t r = 0; r < ord.size() && r < opt.top_blocks; ++r) why[ord[r]].push_back("top_anomaly_count");
     // outliers in mean / range: deviation from the median of the +-5 neighbouring blocks, divided by the overall MAD (z)
     auto outl = [&](auto val, const char* hi, const char* lo) {
@@ -606,7 +662,7 @@ static void select_notable(Analysis& a, const Opt& opt) {
   a.notable_total = sel.size();
   if (sel.size() > opt.max_notable) {
     std::stable_sort(sel.begin(), sel.end(), [&](size_t x, size_t y) {
-      return why[x].size() != why[y].size() ? why[x].size() > why[y].size() : a.blocks[x].nb > a.blocks[y].nb;
+      return why[x].size() != why[y].size() ? why[x].size() > why[y].size() : a.blocks[x].anom() > a.blocks[y].anom();
     });
     sel.resize(opt.max_notable);
     std::sort(sel.begin(), sel.end());
@@ -654,6 +710,38 @@ static void put_series(Out& o, const Analysis& a) {
   o.raw("\"}}");
 }
 
+// A level (median of values) in value units: float32 files print the shortest form of the float32 nearest to it
+static void put_level(Out& o, const Analysis& a, double x) {
+  if (a.vt.dt == DType::F32 && std::isfinite(x)) o.raw(splog_io::shortest_float(static_cast<float>(x)).c_str());
+  else o.num(x * a.vt.mul);
+}
+// missing values (NaN): count and runs, with the mainline level (median of up to 64 points) just before and just after each run
+static void put_missing(Out& o, const Analysis& a) {
+  constexpr size_t kShow = 20;
+  o.f(",\"missing\":{\"count\":%" PRIu64 ",\"runs\":%zu", a.nmiss, a.miss.size());
+  if (a.fi.dtype == DType::F32 && a.fi.det_ver < 2)
+    o.raw(",\"note\":\"file made before v0.2: missing values may sit in the mainline and are not all counted here; re-encode to list them\"");
+  else o.raw(",\"note\":\"NaN points; not counted as anomalies. before/after = mainline median just before / after the run\"");
+  // longest first, then by position
+  std::vector<size_t> ord(a.miss.size());
+  for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+  std::stable_sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return a.miss[x].end - a.miss[x].start > a.miss[y].end - a.miss[y].start; });
+  if (ord.size() > kShow) ord.resize(kShow);
+  std::sort(ord.begin(), ord.end());
+  o.f(",\"runs_shown\":%zu,\"missing_runs\":[", ord.size());
+  for (size_t r = 0; r < ord.size(); ++r) {
+    const MissRun& m = a.miss[ord[r]];
+    if (r) o.raw(",");
+    o.f("{\"start\":%" PRIu64 ",\"end\":%" PRIu64 ",\"length\":%" PRIu64, m.start, m.end, m.end - m.start);
+    a.ta.put(o, "start_time", m.start); a.ta.put_dur(o, "duration_s", m.end - m.start);
+    o.raw(",\"before\":"); put_level(o, a, m.before);
+    o.raw(",\"after\":"); put_level(o, a, m.after);
+    o.raw(",\"change\":"); put_level(o, a, m.after - m.before);
+    o.raw("}");
+  }
+  o.raw("]}");
+}
+
 // ------------------------------------------------------------------ summary
 static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   const DType dt = a.fi.dtype;
@@ -692,12 +780,13 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
     o.raw(",\"mainline_mean\":"); o.num(gmean(a) * a.vt.mul);
   }
   o.raw("}");
+  put_missing(o, a);
   // detected_anomalies
   Quant q = quantiles(a);
   auto dec = deciles(a);
   o.f(",\"detected_anomalies\":{\"note\":\"points the detector put in stream B under the config in 'detector'; 0 does not mean no anomalies\""
       ",\"count\":%" PRIu64 ",\"rate\":", a.nB);
-  o.num(a.valid ? double(a.nB) / a.valid : NAN);
+  o.num(a.valid > a.nmiss ? double(a.nB) / double(a.valid - a.nmiss) : NAN);
   o.f(",\"max_run\":%" PRIu64 ",\"events\":%" PRIu64 ",\"merge_gap\":%u,\"nonfinite\":%" PRIu64 ",\"zero_valued\":%" PRIu64, a.max_run, a.nclusters, opt.merge_gap,
       a.nonfinite, a.zero);
   o.raw(",\"abs_diff_from_block_mean\":"); put_quant(o, q, a.vt.mul);
@@ -741,7 +830,8 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   for (size_t i = 0; i < a.top.size(); ++i) { if (i) o.raw(","); put_event(o, a.top[i], a); }
   o.raw("]}");
   // step_candidates (version 3: the largest per block, plus the count).
-  // level_shift = mainline mean of the next block - mainline mean of the previous block. persistent if |level_shift| >= |jump|/2
+  // level_shift = mainline median of the 64 points from the step on - that of the 64 points before it
+  // (fallback: mean of the next block - mean of the previous block). persistent if |level_shift| >= |jump|/2
   // (spikes longer than M points are also detected as steps, but they return, so the level does not change)
   const auto steps = step_list(a);
   {
@@ -763,8 +853,13 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
       if (r) o.raw(",");
       o.f("{\"index\":%" PRIu64, st.index);
       a.ta.put(o, "time", st.index);
-      o.raw(",\"jump\":"); o.num(st.jump * a.vt.mul);
-      o.raw(",\"level_shift\":"); o.num(st.shift * a.vt.mul);
+      o.raw(",\"jump\":"); put_level(o, a, st.jump);
+      o.raw(",\"level_shift\":"); put_level(o, a, st.shift);
+      const BlkRec& sb = a.blocks[st.blk];
+      if (std::isfinite(sb.lvl_before) && std::isfinite(sb.lvl_after)) {
+        o.raw(",\"level_before\":"); put_level(o, a, sb.lvl_before);
+        o.raw(",\"level_after\":"); put_level(o, a, sb.lvl_after);
+      }
       o.f(",\"persistent\":%s,\"steps_in_block\":%u}", st.persistent ? "true" : "false", st.n);
     }
     o.raw("]");
@@ -821,6 +916,8 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
   if (known) {
     add("k", fa.k, fb.k); addb("adaptive", fa.adaptive, fb.adaptive); add("M", fa.M, fb.M); add("L", fa.L, fb.L); add("step_rule", fa.step_rule, fb.step_rule);
     addb("separate", fa.separate, fb.separate);
+    // the detector rules changed for float32 in v0.2 (they are the same for int32)
+    if ((fa.dtype == DType::F32 || fb.dtype == DType::F32) && fa.det_ver != fb.det_ver) add("rules", fa.det_ver, fb.det_ver);
   }
   if (fa.dtype != fb.dtype) { if (!d.s.empty()) d.raw(","); d.f("\"dtype\":[\"%s\",\"%s\"]", fa.dtype == DType::F32 ? "f32" : "i32", fb.dtype == DType::F32 ? "f32" : "i32"); }
   if (A.vt.sc != B.vt.sc) { if (!d.s.empty()) d.raw(","); d.f("\"scale_exp\":[%d,%d]", A.vt.sc, B.vt.sc); }
@@ -895,8 +992,8 @@ static int compare_json(Out& o, Analysis& A, Analysis& B, const Opt& opt) {
     size_t nbk = 0;
     for (auto* x : ab) if (!x->blocks.empty()) nbk = std::max<size_t>(nbk, x->blocks.back().base / kBlock + 1);
     std::vector<uint64_t> ca(nbk, 0), cb(nbk, 0), pa(nbk, 0), pb(nbk, 0);
-    for (auto& b : A.blocks) { ca[b.base / kBlock] = b.nb; pa[b.base / kBlock] = b.n; }
-    for (auto& b : B.blocks) { cb[b.base / kBlock] = b.nb; pb[b.base / kBlock] = b.n; }
+    for (auto& b : A.blocks) { ca[b.base / kBlock] = b.anom(); pa[b.base / kBlock] = b.n - b.nmiss; }
+    for (auto& b : B.blocks) { cb[b.base / kBlock] = b.anom(); pb[b.base / kBlock] = b.n - b.nmiss; }
     struct Rg { size_t w0, w1; int64_t d; uint64_t na, nb, ptsa, ptsb; };
     std::vector<Rg> rg;
     const size_t nw = (nbk + W - 1) / W;
@@ -1015,7 +1112,7 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
         float x; std::memcpy(&x, &r, 4);
         if (std::isnan(x)) o.f("%" PRIu64 ",NaN,0x%08x,%d\n", start + i, r, flag[i]);
         else if (std::isinf(x)) o.f("%" PRIu64 ",%s,0x%08x,%d\n", start + i, x > 0 ? "Inf" : "-Inf", r, flag[i]);
-        else o.f("%" PRIu64 ",%.9g,0x%08x,%d\n", start + i, static_cast<double>(x), r, flag[i]);
+        else o.f("%" PRIu64 ",%s,0x%08x,%d\n", start + i, splog_io::shortest_float(x).c_str(), r, flag[i]);
       } else {
         if (a.vt.sc) o.f("%" PRIu64 ",%s,%d\n", start + i, splog_io::scaled_int_str(static_cast<int32_t>(r), a.vt.sc).c_str(), flag[i]);
         else o.f("%" PRIu64 ",%" PRId32 ",%d\n", start + i, static_cast<int32_t>(r), flag[i]);
@@ -1040,7 +1137,7 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
         break;
       }
   }
-  a.sigma_value = a.fi.sigma0 * ulp_near(NAN, dt);
+  a.sigma_value = a.fi.sigma0 * sigma_unit(a.fi, NAN);
   o.raw(",\"detector\":");
   if (a.fi.has_config) {   // zoom does not read the overall mean, so sigma0_approx is not output
     o.f("{\"known\":true,\"k\":"); o.num(a.fi.k);
@@ -1064,7 +1161,7 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
       o.f("[%" PRIu64 ",", start + i);
       if (std::isnan(x)) o.raw("\"NaN\"");
       else if (std::isinf(x)) o.raw(x > 0 ? "\"Inf\"" : "\"-Inf\"");
-      else o.f("%.9g", static_cast<double>(x));
+      else o.raw(splog_io::shortest_float(x).c_str());
       o.f(",\"0x%08x\",%d]", r, flag[i]);
     } else {
       if (a.vt.sc) o.f("[%" PRIu64 ",%s,%d]", start + i, splog_io::scaled_int_str(static_cast<int32_t>(r), a.vt.sc).c_str(), flag[i]);

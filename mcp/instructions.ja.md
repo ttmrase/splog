@@ -22,6 +22,7 @@
 - stuck_value_candidates が空でも、global の min/max が他と極端に違えば、mainline_min_index / mainline_max_index を中心に zoom する（長いドロップアウトは本線に入るので、ここが唯一の手がかりになる）。mainline_min_run / mainline_max_run の length が 2 以上なら、その [start, end) が同じ値の続く区間そのものなので、区間はこれを使い、端は start−1 と start、end−1 と end を zoom して確かめる。notable_blocks の range_wide / mean_* のブロックも、min_index / max_index を中心に zoom する。
 - 2 本の比較では、異常件数の差の主因を delta_breakdown（stuck_values と other）で判断し、差が出ている場所は changed_ranges で判断する。changed_ranges は 32,768 点単位なので、区間の端は zoom で確かめてよい。
 - 2 本の比較で config_mismatch が true のときは、検出器の設定が違うので、異常件数の差はデータの違いではなく設定の違いで生じうる。その場合は、データ自体に違いがあると結論しない。
+- 欠損（missing.count が 1 以上）は異常ではなく「データが無い区間」として報告する。missing_runs の [start, end) と時刻をそのまま使い、欠損の前後で水準が変わっていれば（change が detector の sigma0_approx の数倍以上）、「欠損明けに水準が before → after に変化」と別の現象として書く。端は start−1 と end を zoom して確かめてよい。欠損の点の値（NaN）を数値として書かない。
 - 健全性を必ず報告する。status が ok 以外なら次のとおり。
   - truncated: ファイルが途中で切れている。valid_samples までが有効で、それ以降のデータはファイルに無い。
   - corrupt: corrupt_blocks の各ブロックは読めない（reason が理由）。end が null で rest_unreadable: true のブロックがあれば、その start 以降は全部読めない。valid_samples は正しく読めた点数。

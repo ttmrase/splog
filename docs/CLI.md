@@ -7,7 +7,8 @@
 - Values are real values. For a file stored as an integer times 10^scale_exp, the
   output already shows the scaled, exact decimal. A float32 value appears as
   `{"value": number | "NaN" | "Inf" | "-Inf", "bits": "0x…"}`; `bits` is
-  authoritative.
+  authoritative. The number is the shortest decimal that reads back to the same
+  float32 (`0.01`, not `0.00999999978`), the same form `decode` writes.
 - `status` is `"ok"`, `"truncated"` or `"corrupt"`. `valid_samples` counts the points
   that were read correctly. `corrupt_blocks` is a list of
   `{block, start, end, reason}`. An `end` of null means nothing after `start` could
@@ -40,10 +41,14 @@ splog encode <in|-> <out|-> [options]
 | `--time-unit s\|ms\|us\|ns`, `--no-time` | numeric (Unix) time column unit; disable time-column detection |
 | `--delimiter ,\|tab\|;`, `--header`, `--no-header` | override CSV detection |
 | `--decimal auto\|float` | auto: store decimals exactly as scaled int32 when they fit |
-| `--allow-lossy`, `--allow-missing` | accept value changes / NaN for missing values |
+| `--allow-lossy`, `--allow-missing` | accept value changes / store missing values as NaN (float32; missing points go to stream B, never to the mainline) |
 | `--start ISO8601`, `--period 300s\|5min\|1h\|2.5ms\|360Hz` | time axis |
 | `--unit U`, `--name N` | metadata (23 / 63 bytes max) |
 | `--k K`, `--adaptive`, `--level L`, `--version 1..4`, `--quiet` | detector, zstd level, format version |
+| `--detector 1\|2` | detector rules (2 = default since v0.2; 1 = the v0.1 rules, for comparison only; see FORMAT.md) |
+
+If the first data rows have missing values, columns that are empty there are checked
+further down to find the value column.
 
 ## summary
 
@@ -61,19 +66,29 @@ Main fields:
 - Health: `status`, `valid_samples`, `expected_samples`, `a_crc_verified`,
   `corrupt_blocks`.
 - `detector`: `k`, `adaptive`, `sigma0_raw`, `sigma0_approx` (in value units), `M`,
-  `L`, `step_rule`.
+  `L`, `step_rule`, `rules` (detector rules, 1 or 2).
 - `global`: mainline min, max and mean. Also the exact positions
   (`mainline_min_index`, `mainline_max_index`) and the run of identical values around
   them (`mainline_min_run`, `mainline_max_run`).
+- `missing`: missing values (NaN). `count`, `runs`, and `missing_runs` (longest 20,
+  in index order): `{start, end, length, start_time, duration_s, before, after,
+  change}`. `before` / `after` are the mainline medians of up to 64 points just
+  before / after the run, `change = after - before`. Missing points are not
+  anomalies: they are left out of `detected_anomalies` (except `nonfinite`, which
+  counts every NaN/Inf in stream B).
 - `detected_anomalies`:
-  - `count`, `rate`, `max_run`, `events`.
+  - `count`, `rate` (per non-missing point), `max_run`, `events`.
   - `abs_diff_from_block_mean` quantiles and `amplitude_sigma_hist`.
-  - `anomaly_rate_by_decile`, and the same rate with stuck values excluded.
+  - `anomaly_rate_by_decile`, and the same rate with stuck values excluded. Counted at
+    the real positions; a tenth that is entirely missing is null.
   - `anomaly_share_by_decile`.
   - `stuck_value_candidates`, with the first and last index.
   - `top_events`, each with start, duration, peak index, peak value and difference
     from the block mean.
-- `step_candidates`: index, jump, level shift, and whether the step is persistent.
+- `step_candidates`: index, jump, `level_before` / `level_after` (mainline medians of
+  the 64 points before the step and from it), `level_shift = level_after -
+  level_before`, and `persistent` (|level_shift| >= |jump| / 2, same sign). Works in a
+  file of a single block.
 - `notable_blocks`: blocks that stand out by anomaly count, mean or range. Each lists
   its reasons and the positions of its min and max.
 

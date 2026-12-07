@@ -28,8 +28,12 @@ are no other dependencies, because zstd is bundled.
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure   # optional; Python tests need numpy
+ctest --test-dir build -C Release --output-on-failure   # optional
 ```
+
+The tests need Python 3. Most Python tests also need numpy (`pip install numpy`), and
+the MCP test uses the `mcp` package when it is installed. Without numpy, only the C++
+tests and the field-report regression test (`field`) run.
 
 The single executable is `build/splog` (`build/Release/splog.exe` with Visual Studio).
 Without CMake, run `scripts/build_unix.sh` (Linux/macOS) or `scripts\build_win_clang.bat`
@@ -66,7 +70,9 @@ splog decode temperature.splg --out restored.csv
   The file then records how many points changed and the largest absolute error.
 - **Missing values** (empty, `NaN`, `NA`) are an error unless you pass
   `--allow-missing`. A blank line in the middle of the data counts as missing; it is
-  never skipped silently.
+  never skipped silently. Missing points are stored as NaN and kept out of the
+  mainline; `summary` lists them as `missing_runs` with the level just before and
+  after each run.
 - **Time axis:** splog takes the start time and the period (the median interval) from
   the time column. You can also set them with `--start 2026-12-03T09:00:00+09:00` and
   `--period 300s|5min|360Hz`. Where the recorded timestamps jump, splog stores the

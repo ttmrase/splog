@@ -23,9 +23,10 @@ block   = block_header  payload_A  payload_B
 | 14 | 1 | warm-up points for estimating σ0 |
 | 15 | 1 | zstd level (int8) |
 | 16 | 8 | k (float64, threshold in units of σ) |
-| 24 | 8 | σ0 actually used (float64, in the order-preserving integer domain) |
+| 24 | 8 | σ0 actually used (float64; in value units for float32 with rules 2, else in the order-preserving integer domain) |
 | 32 | 8 | step rule (float64) |
-| 40 | 8 | reserved (0) |
+| 40 | 1 | detector rules: 0 = v0.1 rules (written before v0.2), 2 = v0.2 rules (see below) |
+| 41 | 7 | reserved (0) |
 | 48 | 8 | period in seconds (float64) |
 | 56 | 8 | start time, Unix ns, UTC (int64) |
 | 64 | 1 | source type: 0 unknown, 1 i32, 2 f32, 3 i16, 4 u16, 5 f64, 6 text |
@@ -82,7 +83,20 @@ Each value goes through an order-preserving map to uint32. For int32 this is
   payload is zstd-compressed.
 
 A payload is stored uncompressed when compression would not make it smaller. The
-decoder merges A and B by position. It never re-runs the detector.
+decoder merges A and B by position. It never re-runs the detector, so files written
+under either detector rule decode the same way.
+
+### Detector rules
+
+- **Rules 2 (v0.2 and later, default):** float32 values are compared as numbers
+  (σ0 is in value units; its lower bound is the decimal resolution for decimal text,
+  else estimated from the leading points). NaN and ±Inf always go to B and do not
+  enter the mainline history; the mainline restarts at the next finite point.
+- **Rules 0/1 (v0.1):** float32 values were compared through the order-preserving
+  map, which is not linear: near zero, tiny changes looked huge. NaN could enter the
+  mainline. `splog encode --detector 1` still writes this for comparison.
+
+For int32 both rules make exactly the same decisions.
 
 ## Trailer (24 bytes)
 

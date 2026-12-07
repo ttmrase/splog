@@ -82,7 +82,8 @@ for nm in names:
     for mode, k, isbname in (("fixed", "8", "isb_fixed8"), ("adapt", "6", "isb_adapt6")):
         isb = np.fromfile(f"{DATA}/{nm}.{isbname}", dtype=np.uint8)
         path = f"{WORK}/{nm}_{mode}.splg"
-        enc(src, path, *(["--f32"] if f32 else []), "--k", k, *(["--adaptive"] if mode == "adapt" else []))
+        # the Python reference implements the v0.1 rules; int32 decisions are the same under both rules
+        enc(src, path, *(["--f32", "--detector", "1"] if f32 else []), "--k", k, *(["--adaptive"] if mode == "adapt" else []))
         # ---- summary
         s, rc = js("summary", path, "--max-steps", "1000")
         da = s["detected_anomalies"]
@@ -151,21 +152,13 @@ for nm in names:
         sa, _ = js("summary", path, "--all-blocks")
         check(sum(b["anomalies"] for b in sa["blocks"]) == isb.sum() and sa["blocks"][-1]["end"] == N, f"{nm} all-blocks")
         check(all(b["start"] == i * 4096 for i, b in enumerate(sa["blocks"])), f"{nm} all-blocks starts")
-        # decile anomaly rates: recompute per the block-apportioning definition, and close to the raw-data rate
-        cnt = [0.0] * 10; pts = [0.0] * 10
-        for b in sa["blocks"]:
-            for k in range(10):
-                s0, e0 = N * k // 10, N * (k + 1) // 10
-                ov = max(0, min(b["end"], e0) - max(b["start"], s0))
-                cnt[k] += b["anomalies"] * ov / (b["end"] - b["start"]); pts[k] += ov
+        # decile anomaly rates: since v0.2 counted at the real positions, so they equal the raw-data rates exactly
         exact = [isb[N * k // 10: N * (k + 1) // 10].mean() for k in range(10)]
-        check(all(abs(da["anomaly_rate_by_decile"][k] - cnt[k] / pts[k]) < 6e-6 for k in range(10)), f"{nm} rate by decile")
-        check(all(abs(da["anomaly_rate_by_decile"][k] - exact[k]) < 0.1 * exact[k] + 0.002 for k in range(10)), f"{nm} rate by decile ~ exact")
-        sdec = [sum(c_["count_by_decile"][k] for c_ in da["stuck_value_candidates"]) for k in range(10)]
-        check(all(abs(da["anomaly_rate_by_decile_excluding_stuck"][k] - max(0.0, cnt[k] - sdec[k]) / pts[k]) < 6e-6 for k in range(10)), f"{nm} rate excl stuck")
+        check(all(abs(da["anomaly_rate_by_decile"][k] - exact[k]) < 6e-6 for k in range(10)), f"{nm} rate by decile")
+        check(all(abs(da["anomaly_share_by_decile"][k] - isb[N * k // 10: N * (k + 1) // 10].sum() / max(1, isb.sum())) < 6e-4 for k in range(10)), f"{nm} share by decile")
         stuck_mask = np.isin(raw, [int(c_["value"]["bits"], 16) if f32 else c_["value"] & 0xFFFFFFFF for c_ in da["stuck_value_candidates"]]) & (isb == 1)
         exact_x = [(isb[N * k // 10: N * (k + 1) // 10].astype(int) - stuck_mask[N * k // 10: N * (k + 1) // 10]).mean() for k in range(10)]
-        check(all(abs(da["anomaly_rate_by_decile_excluding_stuck"][k] - exact_x[k]) < 0.1 * exact_x[k] + 0.002 for k in range(10)), f"{nm} rate excl stuck ~ exact")
+        check(all(abs(da["anomaly_rate_by_decile_excluding_stuck"][k] - exact_x[k]) < 6e-6 for k in range(10)), f"{nm} rate excl stuck")
         # ---- zoom (JSON and CSV)
         for q in range(25):
             st = rng.randrange(N + 50); cnt = rng.choice([1, 2, 7, 100, 4096, 5000, 9000])

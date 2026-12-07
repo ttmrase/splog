@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(splog VERSION 0.1.0 LANGUAGES C CXX)
+project(splog VERSION 0.2.0 LANGUAGES C CXX)
 
 # splog: lossless time-series log with an anomaly index.
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -95,21 +95,33 @@ if(SPLOG_TESTS)
   add_test(NAME core COMMAND splog_test_core "${SPLOG_DATA}")
   add_test(NAME stream COMMAND splog_test_stream "${SPLOG_DATA}")
   set_tests_properties(core stream PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL")
-  # Python tests (need Python 3 + numpy). They drive the single tool through small wrappers.
+  # Python tests. field needs only Python 3; the others also need numpy (skipped with a note when it is missing).
   find_package(Python3 COMPONENTS Interpreter)
-  if(Python3_Interpreter_FOUND AND SPLOG_LEGACY)
-    add_test(NAME encode_cli COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_enc.py"
-             $<TARGET_FILE:splog_enc> $<TARGET_FILE:splog-cli> "${CMAKE_CURRENT_BINARY_DIR}/enctest")
-    add_test(NAME cli_json COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_cli.py"
-             $<TARGET_FILE:splog-cli> $<TARGET_FILE:splog_enc> "${SPLOG_DATA}" "${CMAKE_CURRENT_BINARY_DIR}/clitest")
-    add_test(NAME single_tool COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_single.py"
-             $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/singletest")
-    # PYTHONUTF8: so Japanese output does not crash on a Windows console (cp1252 etc.)
-    set_tests_properties(encode_cli cli_json single_tool PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "PYTHONUTF8=1;PYTHONIOENCODING=utf-8")
-  endif()
-  if(Python3_Interpreter_FOUND AND EXISTS "${SPLOG_MCPTEST}")
-    add_test(NAME mcp COMMAND ${Python3_EXECUTABLE} "${SPLOG_MCPTEST}"
-             $<TARGET_FILE:splog> "${SPLOG_MCPDIR}/splog_mcp.py" "${CMAKE_CURRENT_BINARY_DIR}/mcptest")
-    set_tests_properties(mcp PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "PYTHONUTF8=1;PYTHONIOENCODING=utf-8")
+  if(Python3_Interpreter_FOUND)
+    set(SPLOG_PYENV "PYTHONUTF8=1;PYTHONIOENCODING=utf-8")   # so Japanese output does not crash on a Windows console (cp1252 etc.)
+    # regressions for the v0.1.0 field report, on generated mock data (standard library only)
+    add_test(NAME field COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_field.py"
+             $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/fieldtest")
+    set_tests_properties(field PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
+    execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy" RESULT_VARIABLE SPLOG_NUMPY_RC OUTPUT_QUIET ERROR_QUIET)
+    if(NOT SPLOG_NUMPY_RC EQUAL 0)
+      message(STATUS "splog: numpy not found; the Python tests other than 'field' are skipped (pip install numpy)")
+    else()
+      if(SPLOG_LEGACY)
+        add_test(NAME encode_cli COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_enc.py"
+                 $<TARGET_FILE:splog_enc> $<TARGET_FILE:splog-cli> "${CMAKE_CURRENT_BINARY_DIR}/enctest")
+        add_test(NAME cli_json COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_cli.py"
+                 $<TARGET_FILE:splog-cli> $<TARGET_FILE:splog_enc> "${SPLOG_DATA}" "${CMAKE_CURRENT_BINARY_DIR}/clitest")
+        set_tests_properties(encode_cli cli_json PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
+      endif()
+      add_test(NAME single_tool COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_single.py"
+               $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/singletest")
+      set_tests_properties(single_tool PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
+      if(EXISTS "${SPLOG_MCPTEST}")
+        add_test(NAME mcp COMMAND ${Python3_EXECUTABLE} "${SPLOG_MCPTEST}"
+                 $<TARGET_FILE:splog> "${SPLOG_MCPDIR}/splog_mcp.py" "${CMAKE_CURRENT_BINARY_DIR}/mcptest")
+        set_tests_properties(mcp PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
+      endif()
+    endif()
   endif()
 endif()

@@ -11,12 +11,13 @@
 //         --delimiter ,|tab|;  --header / --no-header
 //         --decimal auto|float  auto: store "integer x 10^-d" losslessly if decimals have <= 9 digits and fit int32 (default)
 //                               float: store as float32 (needs --allow-lossy if any value changes)
-//         --allow-missing  store empty / NaN / NA as NaN (as float32)
+//         --allow-missing  store empty / NaN / NA as NaN (as float32; missing points go to the anomaly index, not the mainline)
 // Conversions that change values (float64 -> float32, decimal -> float32) are refused by default. With --allow-lossy
 // they are allowed, and the file records how many points changed and the largest absolute error.
 // Time axis: start time and period (median interval) come from the time column. --start ISO8601 and
 // --period 300s|5min|360Hz set or override them.
-// Other: --unit U, --name NAME, --k K, --adaptive, --level L, --version V (1-4, default 4), --quiet
+// Other: --unit U, --name NAME, --k K, --adaptive, --level L, --version V (1-4, default 4), --quiet,
+//        --detector 1|2 (detector rules; 2 = default since v0.2, 1 = the v0.1 rules, only for comparison)
 // Exit codes: 0 ok, 2 usage / IO / parse error, 3 refused because values would change
 // Messages: English by default, Japanese with SPLOG_LANG=ja or a Japanese locale.
 // Input is assumed little-endian (Windows / Linux / macOS on x86-64 / ARM64).
@@ -39,7 +40,8 @@
 // 値が変わる変換（float64 → float32、小数 → float32）は既定では拒否する。--allow-lossy で許可すると、
 // 変わった点の数と最大の絶対誤差をファイルに記録する。
 // 時間軸: 時刻列から開始時刻と周期（間隔の中央値）を求める。--start ISO8601、--period 300s|5min|360Hz で指定・上書き
-// その他: --unit 単位、--name 系列名、--k K、--adaptive、--level L、--version V（1〜4、既定 4）、--quiet
+// その他: --unit 単位、--name 系列名、--k K、--adaptive、--level L、--version V（1〜4、既定 4）、--quiet、
+//         --detector 1|2（検出器の規則。2 が v0.2 からの既定、1 は v0.1 の規則で比較用）
 // 終了コード: 0 成功、2 使い方・入出力・読み取りの誤り、3 値が変わるため変換しなかった
 // メッセージ: 既定は英語。SPLOG_LANG=ja か日本語のロケールで日本語になる。
 // 入力はリトルエンディアンを前提とする（x86-64 / ARM64 の Windows・Linux・macOS）。
@@ -66,7 +68,7 @@ static void usage() {
                "       [--column NAME|N] [--time-column NAME|N] [--time-unit s|ms|us|ns] [--no-time] [--delimiter ,|tab|;]\n"
                "       [--header|--no-header] [--decimal auto|float] [--allow-missing] [--allow-lossy]\n"
                "       [--start ISO8601] [--period 300s|5min|360Hz] [--unit U] [--name NAME]\n"
-               "       [--k K] [--adaptive] [--level L] [--version 1|2|3|4] [--quiet]\n"
+               "       [--k K] [--adaptive] [--level L] [--version 1|2|3|4] [--detector 1|2] [--quiet]\n"
                "%s", TR("exit: 0 ok, 2 usage/IO/parse error, 3 refused because values would change (use --allow-lossy)\n",
                        "終了コード: 0 成功、2 使い方・入出力・読み取りの誤り、3 値が変わるため変換しなかった（--allow-lossy で許可）\n"));
 }
@@ -307,7 +309,25 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
     std::vector<size_t> numeric;
     for (size_t k = 0; k < ncol; ++k)
       if (k != tcol && looks_number(s.data() + f2[k].first, f2[k].second, delim)) numeric.push_back(k);
-    if (numeric.empty()) die("%s", TR("no numeric column found; choose one with --column", "数値の列が見つかりません。--column で指定してください"));
+    if (numeric.empty()) {
+      // The first data row may have missing values (empty, NaN, NA): read ahead and take the first such column that has a number
+      std::vector<size_t> pend;
+      for (size_t k = 0; k < ncol; ++k)
+        if (k != tcol && is_missing_token(s.data() + f2[k].first, f2[k].second)) pend.push_back(k);
+      if (!pend.empty()) {
+        LineReader r = out.start;
+        std::vector<std::pair<size_t, size_t>> ff;
+        size_t rb, re;
+        for (uint64_t rows = 0; numeric.empty() && rows < 1000000 && r.next(rb, re); ++rows) {
+          split_line(s, rb, re, delim, ff, r.lineno);
+          for (size_t k : pend)
+            if (k < ff.size() && looks_number(s.data() + ff[k].first, ff[k].second, delim)) { numeric.push_back(k); break; }
+        }
+      }
+    }
+    if (numeric.empty())
+      die("%s", TR("no numeric column found (columns that start with missing values are checked further down); choose one with --column",
+                   "数値の列が見つかりません（先頭が欠損の列は先まで調べました）。--column で指定してください"));
     vcol = numeric[0];
     if (numeric.size() > 1 && !A.quiet) {
       std::string others;
@@ -331,6 +351,7 @@ struct Values {
   SeriesMeta meta;
   uint64_t first_lossy_line = 0; std::string first_lossy_text, first_lossy_stored;
   uint64_t missing = 0;
+  double quantum = 0;   // value resolution of decimal text stored as float32 (10^-digits), 0 if unknown
 };
 static uint32_t f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 
@@ -377,6 +398,7 @@ static Values convert_csv_values(const std::string& s, const CsvData& c, const A
   // pass 3: float32. Lossless if the shortest representation equals the original text ("0.5", "1.25e-3", ...)
   V.dt = DType::F32;
   V.meta.scale_exp = 0;
+  if (all_dec && d <= 9) V.quantum = std::pow(10.0, -d);   // lower bound for the detector's noise estimate
   size_t i = 0;
   c.for_each(s, [&](const char* p, size_t len, const char*, size_t, uint64_t line) {
     if (is_missing_token(p, len)) { V.raw[i++] = 0x7FC00000u; return; }
@@ -488,6 +510,11 @@ int main(int argc0, char** argv0) {
     else if (a == "--name") A.name = val();
     else if (a == "--k") A.cfg.sep.k = std::atof(val().c_str());
     else if (a == "--adaptive") A.cfg.sep.adaptive = true;
+    else if (a == "--detector") {
+      const std::string v = val();
+      if (v != "1" && v != "2") die("%s", TR("--detector must be 1 or 2", "--detector は 1 か 2 です"));
+      A.cfg.sep.det_ver = v[0] - '0';
+    }
     else if (a == "--version") A.cfg.version = std::atoi(val().c_str());
     else if (a == "--level") A.cfg.level = std::atoi(val().c_str());
     else if (a == "--quiet") A.quiet = true;
@@ -592,6 +619,7 @@ int main(int argc0, char** argv0) {
   }
   std::snprintf(M.name, sizeof M.name, "%s", A.name.c_str());
   A.cfg.sep.dtype = V.dt;
+  A.cfg.sep.quantum = V.quantum;
   A.cfg.meta = M;
 
   // ---- write (to a temporary file, then rename)

@@ -129,6 +129,7 @@ int main(int argc, char** argv) {
       cfg.sep.dtype = f32 ? DType::F32 : DType::I32;
       cfg.sep.adaptive = mode == 1;
       cfg.sep.k = mode == 1 ? 6 : 8;
+      cfg.sep.det_ver = 1;   // the Python reference implements the v0.1 rules (float32 as order-preserving integers)
       cfg.level = 3;
       size_t sz = 0;
       auto isb = roundtrip(c, raw, cfg, std::string(nm) + (mode ? "/adapt6" : "/fixed8"), &rng, &sz);
@@ -138,6 +139,30 @@ int main(int argc, char** argv) {
       CHECK(diff == 0, "%s python mismatch %zu", nm, diff);
       std::printf("  %-16s %s  B=%5zu  diff_vs_python=%zu  size=%zu  mismatch=0%s\n", nm, mode ? "adapt k=6 " : "fixed k=8 ",
                   nb, diff, sz, g_fail ? " (FAILURES)" : "");
+    }
+  }
+
+  // ---- 1b. the same data with the v0.2 rules: bit-exact, and int32 decisions identical to the v0.1 rules
+  std::printf("[1b] detector rules v0.2 (det_ver 2)\n");
+  for (const char* nm : names) {
+    std::string base = dir + "/" + nm;
+    bool f32 = std::string(nm).find("f32") != std::string::npos;
+    auto bytes = load(base + (f32 ? ".f32" : ".i32"));
+    std::vector<uint32_t> raw(bytes.size() / 4);
+    std::memcpy(raw.data(), bytes.data(), raw.size() * 4);
+    for (int mode = 0; mode < 2; ++mode) {
+      EncConfig cfg;
+      cfg.sep.dtype = f32 ? DType::F32 : DType::I32;
+      cfg.sep.adaptive = mode == 1;
+      cfg.sep.k = mode == 1 ? 6 : 8;
+      cfg.level = 3;
+      size_t sz = 0;
+      auto isb = roundtrip(c, raw, cfg, std::string(nm) + (mode ? "/adapt6/v2" : "/fixed8/v2"), &rng, &sz);
+      size_t nb = 0, diff = 0;
+      auto py = load(base + (mode ? ".isb_adapt6" : ".isb_fixed8"));
+      for (size_t i = 0; i < raw.size(); ++i) { nb += isb[i]; diff += isb[i] != py[i]; }
+      if (!f32) CHECK(diff == 0, "%s v2 int32 differs from v0.1 rules %zu", nm, diff);
+      std::printf("  %-16s %s  B=%5zu  diff_vs_v0.1=%zu  size=%zu\n", nm, mode ? "adapt k=6 " : "fixed k=8 ", nb, diff, sz);
     }
   }
 
