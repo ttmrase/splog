@@ -81,7 +81,7 @@ check(res["protocolVersion"] == "2025-06-18" and res["serverInfo"]["name"] == "s
 check("splog_zoom" in res.get("instructions", "") and "[start, end)" in res["instructions"], "instructions included")
 tools = c.req("tools/list")["result"]["tools"]
 names = [t["name"] for t in tools]
-check(names == ["splog_list_files", "splog_info", "splog_summary", "splog_compare", "splog_zoom", "splog_check"], f"tool names {names}")
+check(names == ["splog_list_files", "splog_info", "splog_summary", "splog_compare", "splog_zoom", "splog_check", "splog_verify"], f"tool names {names}")
 check(all(t["inputSchema"]["type"] == "object" and t["annotations"]["readOnlyHint"] for t in tools), "schemas and read-only hints")
 check(c.req("ping")["result"] == {}, "ping")
 check(c.req("frobnicate")["error"]["code"] == -32601, "unknown method")
@@ -126,6 +126,16 @@ t, e = c.tool("splog_check", {"file": "temp.splg", "indexes": list(range(101))})
 check(e and "1..100" in t, "check count limit")
 t, e = c.tool("splog_zoom", {"file": "temp.splg", "start": 0, "count": 5000})
 check(e and "count must be" in t, "zoom count limit")
+t, e = c.tool("splog_verify", {"file": "temp.splg"})
+vf = json.loads(t) if not e else {}
+check(not e and vf.get("verdict") == "ok" and vf.get("sealed") is False and len(vf.get("file_sha256", "")) == 64, f"verify {t[:200]}")
+t, e = c.tool("splog_verify", {"file": "temp.splg", "expect": "0" * 64, "tolerance": "500ms"})
+vf = json.loads(t) if not e else {}
+check(not e and vf.get("verdict") == "failed" and vf["expect"]["match"] is False, "verify --expect mismatch")
+t, e = c.tool("splog_verify", {"file": "temp.splg", "expect": "zz"})
+check(e and "SHA-256" in t, "verify expect validated")
+t, e = c.tool("splog_verify", {"file": "temp.splg", "tolerance": "1; rm"})
+check(e and "tolerance" in t, "verify tolerance validated")
 t, e = c.tool("splog_compare", {"file_a": "temp.splg", "file_b": "temp_b.splg", "strict": False})
 cmp_ = json.loads(t)
 check(not e and "delta_breakdown" in cmp_ and "changed_ranges" in cmp_, "compare")
@@ -226,7 +236,7 @@ else:
                 ini = await session.initialize()
                 check(g(g(ini, "server_info", "serverInfo"), "name") == "splog" and bool(ini.instructions), "sdk initialize")
                 lt = await session.list_tools()
-                check(len(lt.tools) == 6, "sdk list_tools")
+                check(len(lt.tools) == 7, "sdk list_tools")
                 cr = await session.call_tool("splog_zoom", {"file": "temp.splg", "start": 40198, "count": 4})
                 rows = json.loads(cr.content[0].text)["rows"]
                 check(not g(cr, "is_error", "isError") and [r[0] for r in rows] == [40198, 40199, 40200, 40201] and rows[0][1] == 0, f"sdk call_tool {rows}")

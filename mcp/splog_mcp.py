@@ -27,13 +27,14 @@ splog_mcp.py — splog のログを AI アシスタント（Claude Desktop、Cla
 標準入出力で MCP（1 行 1 メッセージの JSON-RPC 2.0）を話し、要求のたびに splog の実行ファイルを呼ぶ。
 Python の標準ライブラリだけを使う。ツールが扱うファイルは --root の中に限る。
 """
-import argparse, fnmatch, json, locale, os, shutil, subprocess, sys, time
+import argparse, fnmatch, json, locale, os, re, shutil, subprocess, sys, time
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
 MAX_ZOOM = 2000
 MAX_CHECK = 100
 MAX_LIST = 500
+MAX_VERIFY_LIST = 200
 DATA_EXT = (".splg",)
 INPUT_EXT = (".csv", ".tsv", ".txt", ".dat", ".bin", ".raw", ".i16", ".u16", ".i32", ".f32", ".f64")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -206,12 +207,13 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 f"Decodes the raw data of the half-open range [start, start+count) bit-exactly (up to {MAX_ZOOM} points per call, about 2 ms). "
                 "Rows are [index, value, is_anomaly] ([index, value, bits, is_anomaly] for float files; is_anomaly=1 means the detector put the point "
                 "in B). Values are real values (see series.unit). If the range touches a corrupt block, no rows are returned for that part and "
-                "corrupt_blocks gives the reason. With a time axis, start_time and the rule for row times are included. "
+                "corrupt_blocks gives the reason. With a time axis, start_time and the rule for row times are included (files that store every "
+                "point's time return row_times, the exact time of each row). "
                 "Always confirm here the indexes and values your claims rest on. 20-200 points around an index from the summary "
                 "(mainline_min_index etc.) is enough (about 500 tokens per 100 points).",
                 f"生データを半開区間 [start, start+count) だけビット単位で正確に復元して返す（1 回 {MAX_ZOOM} 点まで、約 2 ms）。"
                 "行は [index, value, is_anomaly]（float のファイルは [index, value, bits, is_anomaly]。is_anomaly=1 は検出器が B に入れた点）。値は実際の値（単位は series.unit）。破損ブロックに掛かると、その部分の行は返らず corrupt_blocks に理由が出る。"
-                "時間軸があれば start_time と行の時刻の決まりも返る。"
+                "時間軸があれば start_time と行の時刻の決まりも返る（全点の時刻を持つファイルは row_times に各行の正確な時刻が入る）。"
                 "主張の根拠となる index と値は必ずここで確かめる。summary の index（mainline_min_index など）を中心に 20〜200 点で十分（100 点で約 500 トークン）。"),
             "inputSchema": {
                 "type": "object",
@@ -243,6 +245,35 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                                 "description": T(lang, f"indexes to read (0-based), 1-{MAX_CHECK} of them", f"読む index（0 始まり）、1〜{MAX_CHECK} 個")},
                 },
                 "required": ["file", "indexes"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "splog_verify",
+            "title": T(lang, "Integrity and time order (format v5)", "完全性と時刻の順序（形式 v5）"),
+            "description": T(lang,
+                "Checks a file's integrity and the order of its stored times. Reads every block and CRC; for sealed files (format v5, "
+                "--seal) recomputes the SHA-256 in the seal; for files with a time stream checks the order witness: with the listed outliers "
+                "removed, the stored times never decrease. Returns status, file_sha256, sealed, seal.content_sha256_ok, order (outliers, "
+                "jumped_ahead, late, max_lateness_s, backward_steps, listed[index, time, kind, lateness_s]), problems and verdict. "
+                "Pass expect (a SHA-256 the user kept elsewhere) to detect a rewritten file; without it a seal only shows the file is "
+                "self-consistent, so never call a file untampered unless expect matched. tolerance (e.g. 500ms) also counts the outliers "
+                "late by more than that.",
+                "ファイルの完全性と、保存された時刻の順序を確かめる。全ブロックと CRC を読み、封印つき（形式 v5、--seal）なら封印の SHA-256 を計算し直し、"
+                "時刻列があれば順序の証人（挙げた外れ点を除くと時刻は一度も減らない）を確かめる。返り値は status、file_sha256、sealed、seal.content_sha256_ok、"
+                "order（outliers、jumped_ahead、late、max_lateness_s、backward_steps、listed[index, time, kind, lateness_s]）、problems、verdict。"
+                "書き換えを見破るには expect（ユーザーが別の場所に残した SHA-256）を渡す。expect がなければ封印は「ファイルが自己矛盾していない」ことしか示さないので、"
+                "expect が一致しない限り「改ざんされていない」とは書かない。tolerance（例 500ms）を付けると、それより大きく遅れた外れ点の数も返す。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": file_p,
+                    "expect": {"type": "string", "description": T(lang, "SHA-256 (hex) of the file kept elsewhere (optional)", "別の場所に残したファイルの SHA-256（16 進、任意）")},
+                    "tolerance": {"type": "string", "description": T(lang, "lateness allowed, e.g. 500ms, 2s (optional)", "許す遅れ。例 500ms, 2s（任意）")},
+                    "list": {"type": "integer", "description": T(lang, f"how many outliers to list (default 20, at most {MAX_VERIFY_LIST})", f"挙げる外れ点の数（既定 20、最大 {MAX_VERIFY_LIST}）")},
+                },
+                "required": ["file"],
                 "additionalProperties": False,
             },
             "annotations": ro,
@@ -417,6 +448,24 @@ class Server:
             args = ["zoom", self.resolve(a.get("file")), "--start", str(st), "--count", str(cnt)]
         elif name == "splog_check":
             return self.check(a)
+        elif name == "splog_verify":
+            args = ["verify", self.resolve(a.get("file"))]
+            ex = a.get("expect")
+            if ex not in (None, ""):
+                ex = str(ex).strip()
+                if not re.fullmatch(r"[0-9A-Fa-f]{64}", ex):
+                    raise ToolError("expect must be a SHA-256 in hex (64 characters)")
+                args += ["--expect", ex]
+            tol = a.get("tolerance")
+            if tol not in (None, ""):
+                if not re.fullmatch(r"[0-9.]+(ns|us|ms|s|min|h)?", str(tol)):
+                    raise ToolError("tolerance must look like 500ms, 2s or 1min")
+                args += ["--tolerance", str(tol)]
+            try:
+                n = int(a.get("list", 20))
+            except (TypeError, ValueError):
+                raise ToolError("list must be an integer")
+            args += ["--list", str(max(0, min(MAX_VERIFY_LIST, n)))]
         elif name == "splog_encode" and self.allow_write:
             return self.encode(a)
         else:

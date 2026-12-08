@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace splog_io {
 
@@ -249,6 +250,50 @@ inline int frac_digits_for(double period_s, int64_t start_ns) {
   const int64_t p = static_cast<int64_t>(std::llround(pns));
   int dp = std::fabs(pns - double(p)) > 1e-3 ? 9 : need(p);
   return d > dp ? d : dp;
+}
+
+// ------------------------------------------------------------------ order witness (format v5)
+// Smallest set R of points whose removal leaves the times non-decreasing (longest non-decreasing subsequence,
+// patience sorting with predecessor links, O(n log n), O(n) memory). Also classifies each outlier:
+//   late  ... its time is below the running maximum M of the kept points before it (lateness = M - t)
+//   early ... otherwise (it jumped ahead of the points after it, e.g. a clock glitch into the future)
+struct OrderStats {
+  std::vector<uint64_t> outliers;        // ascending indices (R)
+  uint64_t k_early = 0, backward = 0;
+  int64_t max_late_ns = 0, max_back_ns = 0, t_min = 0, t_max = 0;
+};
+inline int64_t sat_diff(int64_t a, int64_t b) {   // a - b for a >= b, saturating at INT64_MAX
+  const uint64_t d = static_cast<uint64_t>(a) - static_cast<uint64_t>(b);
+  return d > static_cast<uint64_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(d);
+}
+inline OrderStats order_witness(const std::vector<int64_t>& t) {
+  OrderStats S;
+  const size_t n = t.size();
+  if (n == 0) return S;
+  std::vector<uint64_t> tails;               // tails[L] = index of the smallest last element of a run of length L+1
+  std::vector<int64_t> pred(n, -1);
+  tails.reserve(1024);
+  for (size_t i = 0; i < n; ++i) {
+    // first L whose tail is > t[i] (non-decreasing: equal values extend the run)
+    size_t lo = 0, hi = tails.size();
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if (t[tails[mid]] <= t[i]) lo = mid + 1; else hi = mid; }
+    if (lo > 0) pred[i] = static_cast<int64_t>(tails[lo - 1]);
+    if (lo == tails.size()) tails.push_back(i); else tails[lo] = i;
+  }
+  std::vector<uint8_t> keep(n, 0);
+  for (int64_t j = static_cast<int64_t>(tails.back()); j >= 0; j = pred[static_cast<size_t>(j)]) keep[static_cast<size_t>(j)] = 1;
+  std::vector<int64_t>().swap(pred);
+  bool have = false; int64_t M = 0;
+  S.t_min = S.t_max = t[0];
+  for (size_t i = 0; i < n; ++i) {
+    S.t_min = std::min(S.t_min, t[i]); S.t_max = std::max(S.t_max, t[i]);
+    if (i && t[i] < t[i - 1]) { ++S.backward; S.max_back_ns = std::max(S.max_back_ns, sat_diff(t[i - 1], t[i])); }
+    if (keep[i]) { M = t[i]; have = true; continue; }
+    S.outliers.push_back(i);
+    if (have && t[i] < M) S.max_late_ns = std::max(S.max_late_ns, sat_diff(M, t[i]));
+    else ++S.k_early;
+  }
+  return S;
 }
 
 }  // namespace splog_io

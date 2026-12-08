@@ -28,7 +28,7 @@
 #include <string>
 
 #ifndef SPLOG_VERSION
-#define SPLOG_VERSION "0.3.0"
+#define SPLOG_VERSION "0.3.1"
 #endif
 
 int splog_enc_main(int argc, char** argv);
@@ -41,10 +41,12 @@ static void help() {
       "usage:\n"
       "  splog encode  <in|-> <out|->  [--format raw|csv] [--type i32|f32|i16|u16|f64] [--column C] [--time-column C]\n"
       "                                [--period 300s|360Hz] [--start ISO8601] [--unit U] [--name N] [--allow-lossy] ...\n"
+      "                                [--keep-time] [--seal]   (format v5: every point's time, order witness, SHA-256 seal)\n"
       "  splog summary <file>          [--top-events N] [--all-blocks] [--merge-gap n] ...\n"
       "  splog compare <a> <b>         [--strict] ...\n"
       "  splog zoom    <file>          (--start i --count n | --center i --window w) [--json|--csv]\n"
       "  splog decode  <file>          [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
+      "  splog verify  <file>          [--expect SHA256] [--tolerance 500ms] [--list N]\n"
       "  splog info    <file>\n"
       "  splog version\n"
       "\n"
@@ -104,6 +106,10 @@ static int info(const std::string& path) {
     if (m.has_period) { std::snprintf(b, sizeof b, ",\"period_s\":%.15g", m.period_s); o += b; jstr("period", splog_io::describe_period(m.period_s).c_str()); }
     if (m.has_period) { std::snprintf(b, sizeof b, ",\"irregular_intervals\":%" PRIu32 ",\"time_jumps_recorded\":%d", m.irregular_count, m.n_anchors); o += b; }
   }
+  if (fi.version >= 5) {
+    std::snprintf(b, sizeof b, ",\"time_stream\":%s,\"sealed\":%s", fi.has_time_records() ? "true" : "false", fi.sealed() ? "true" : "false");
+    o += b;
+  }
   o += ",\"note\":\"header only; run 'splog summary' to read and verify the data\"}\n";
   std::fwrite(o.data(), 1, o.size(), stdout);
   return 0;
@@ -119,9 +125,9 @@ int main(int argc0, char** argv0) {
   if (argc < 2) { help(); return 2; }
   const std::string cmd = argv[1];
   if (cmd == "encode") return splog_enc_main(argc - 1, argv + 1);
-  if (cmd == "summary" || cmd == "compare" || cmd == "zoom" || cmd == "decode") return splog_cli_main(argc, argv);
+  if (cmd == "summary" || cmd == "compare" || cmd == "zoom" || cmd == "decode" || cmd == "verify") return splog_cli_main(argc, argv);
   if (cmd == "info" && argc == 3) return info(argv[2]);
-  if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (format v%d, zstd %s)\n", SPLOG_VERSION, splog::kVersion, ZSTD_versionString()); return 0; }
+  if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (format v%d; v%d with --keep-time/--seal; zstd %s)\n", SPLOG_VERSION, splog::kVersion, splog::kVersionMax, ZSTD_versionString()); return 0; }
   if (cmd == "help" || cmd == "--help" || cmd == "-h") { help(); return 0; }
   std::fprintf(stderr, TR("unknown command: %s\n\n", "知らないコマンドです: %s\n\n"), cmd.c_str());
   help();

@@ -46,6 +46,8 @@ splog encode <in|-> <out|-> [options]
 | `--unit U`, `--name N` | metadata (23 / 63 bytes max) |
 | `--k K`, `--adaptive`, `--level L`, `--version 1..4`, `--quiet` | detector, zstd level, format version |
 | `--detector 1\|2` | detector rules (2 = default since v0.2; 1 = the v0.1 rules, for comparison only; see FORMAT.md) |
+| `--keep-time` | format v5: store every point's time exactly, with the order witness (needs a CSV time column) |
+| `--seal` | format v5: also write a seal (SHA-256 of the file and the order statistics) and print the file's SHA-256; works without a time column too (seal only) |
 
 If the first data rows have missing values, columns that are empty there are checked
 further down to find the value column.
@@ -133,7 +135,9 @@ splog zoom <file> (--start i --count n | --center i --window w) [--json | --csv]
 The output contains rows `[index, value, is_anomaly]`. Float files add a `bits`
 column. With a time axis, the output adds `start_time`, `period_s` and `time_rule`,
 and `time_jump_in_range` when a recorded jump falls inside the range. Corrupt blocks
-inside the range are listed, and their rows are omitted.
+inside the range are listed, and their rows are omitted. For files that store every
+point's time (format v5), the JSON has `row_times` (the exact time of each row, in the
+order of `rows`) and the CSV has a `time` column.
 
 ## decode
 
@@ -142,7 +146,8 @@ splog decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path
 ```
 
 - `csv`: `index,value`, or `index,time,value` when the file has both a start time and
-  a period. Values match the source text: decimals keep their digits, and floats use
+  a period. For format v5 files with time records, the time column is the stored time
+  of every point (exact, as many fraction digits as needed). Values match the source text: decimals keep their digits, and floats use
   the shortest form that round-trips.
 - `raw`: the stored 4-byte values.
 - `raw-src`: the original binary type. i16, u16 and f64 inputs come back
@@ -157,4 +162,35 @@ splog info <file>
 ```
 
 Reads only the file header and prints its settings and series metadata. It does not
-verify the data; use `summary` for that.
+verify the data; use `summary` or `verify` for that. Format v5 files add `time_stream`
+and `sealed`.
+
+## verify
+
+```
+splog verify <file> [--expect SHA256] [--tolerance 500ms] [--list N]
+```
+
+Reads every block (all CRCs), every time record and the seal, and prints JSON:
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, `truncated` or `corrupt` |
+| `file_sha256` | SHA-256 of the whole file |
+| `expect.match` | with `--expect`: whether `file_sha256` equals the value kept elsewhere |
+| `sealed`, `seal.content_sha256_ok`, `seal.stats_match` | the seal's SHA-256 matches the bytes before it; the order statistics in the seal match the data |
+| `time_stream.complete` | every block has its time record, in order |
+| `order.outliers`, `jumped_ahead`, `late`, `max_lateness_s` | the order witness (see FORMAT.md) |
+| `order.backward_steps`, `max_backward_s` | how often and how far the time went back from one point to the next |
+| `order.witness_ok` | with the listed outliers removed, the times never decrease |
+| `order.outliers_beyond_tolerance` | with `--tolerance`: outliers that jumped ahead or are late by more than the tolerance |
+| `order.listed` | the first N outliers (`--list`, default 20): index, time, kind, lateness_s |
+| `problems`, `verdict` | every failed check; `ok` or `failed` |
+
+Exit code 0 when the verdict is ok, 1 when it failed, 2 for usage or I/O errors.
+Without `--expect`, `ok` means the file is self-consistent, not that it was never
+replaced (see "What a seal does and does not prove" in FORMAT.md).
+
+In `summary`, format v5 files with time records also get an `order` section (outlier
+counts, the first 5 outliers) and `series.time_axis.exact_times: true`; every `*_time`
+is then the stored time of that index.

@@ -69,6 +69,7 @@ static void usage() {
                "       [--header|--no-header] [--decimal auto|float] [--allow-missing] [--allow-lossy]\n"
                "       [--start ISO8601] [--period 300s|5min|360Hz] [--unit U] [--name NAME]\n"
                "       [--k K] [--adaptive] [--level L] [--version 1|2|3|4] [--detector 1|2] [--quiet]\n"
+               "       [--keep-time] [--seal]   (format v5: store every point's time and the order witness / seal the file)\n"
                "%s", TR("exit: 0 ok, 2 usage/IO/parse error, 3 refused because values would change (use --allow-lossy)\n",
                        "終了コード: 0 成功、2 使い方・入出力・読み取りの誤り、3 値が変わるため変換しなかった（--allow-lossy で許可）\n"));
 }
@@ -88,7 +89,7 @@ struct Args {
   std::string in, out, format, type = "i32", column, time_column, time_unit = "s", delimiter, decimal = "auto";
   std::string start, period, unit, name;
   int header = -1;   // -1 auto, 0 none, 1 present
-  bool no_time = false, allow_missing = false, allow_lossy = false, quiet = false;
+  bool no_time = false, allow_missing = false, allow_lossy = false, quiet = false, keep_time = false, seal = false;
   EncConfig cfg;
 };
 
@@ -427,6 +428,7 @@ struct TimeInfo {
   bool ok = false; int64_t start = 0; double period = 0; uint32_t irregular = 0, nonmono = 0;
   int64_t median = 0, first_irr_gap = 0; uint64_t first_irr = 0; bool naive = true; int offset = 0;
   std::vector<std::pair<uint64_t, int64_t>> irr;   // point after each irregular interval and its real time (first 5)
+  std::vector<int64_t> t;                          // every point's time (kept for --keep-time / --seal)
 };
 static TimeInfo convert_times(const std::string& s, const CsvData& c, const Args& A) {
   TimeInfo T;
@@ -460,7 +462,7 @@ static TimeInfo convert_times(const std::string& s, const CsvData& c, const Args
     std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2, tmp.end());
     T.median = tmp[tmp.size() / 2];
     std::vector<int64_t>().swap(tmp);
-    if (T.median <= 0) die(TR("time does not increase (median interval %" PRId64 " ns); check the row order", "時刻が増えていません（間隔の中央値 %" PRId64 " ns）。行の順番を確かめてください"), T.median);
+    if (T.median <= 0 && !A.keep_time && !A.seal) die(TR("time does not increase (median interval %" PRId64 " ns); check the row order", "時刻が増えていません（間隔の中央値 %" PRId64 " ns）。行の順番を確かめてください"), T.median);
     T.period = double(T.median) / 1e9;
     for (size_t i = 1; i < n; ++i) {
       const int64_t x = t[i] - t[i - 1];
@@ -471,6 +473,7 @@ static TimeInfo convert_times(const std::string& s, const CsvData& c, const Args
       }
     }
   }
+  if (A.keep_time || A.seal) T.t.swap(t);
   return T;
 }
 
@@ -518,6 +521,8 @@ int main(int argc0, char** argv0) {
     else if (a == "--version") A.cfg.version = std::atoi(val().c_str());
     else if (a == "--level") A.cfg.level = std::atoi(val().c_str());
     else if (a == "--quiet") A.quiet = true;
+    else if (a == "--keep-time") A.keep_time = true;
+    else if (a == "--seal") A.seal = true;
     else if (a.size() > 1 && a[0] == '-' && a[1] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     else pos.push_back(a);
   }
@@ -525,6 +530,7 @@ int main(int argc0, char** argv0) {
   A.in = pos[0]; A.out = pos[1];
   if (A.cfg.version < 1 || A.cfg.version > 4) die("%s", TR("--version must be 1 to 4", "--version は 1〜4 です"));
   if (A.cfg.version == 1) A.cfg.checksum = false;
+  if ((A.keep_time || A.seal) && A.cfg.version != 4) die("%s", TR("--keep-time / --seal write format v5; do not combine them with --version", "--keep-time / --seal は形式 v5 で書きます。--version と一緒には使えません"));
   if (A.decimal != "auto" && A.decimal != "float") die("%s", TR("--decimal must be auto or float", "--decimal は auto か float です"));
   if (A.format.empty()) {
     std::string lo = A.in;
@@ -621,6 +627,23 @@ int main(int argc0, char** argv0) {
   A.cfg.sep.dtype = V.dt;
   A.cfg.sep.quantum = V.quantum;
   A.cfg.meta = M;
+  // ---- format v5: every point's time, order witness, seal
+  splog_io::OrderStats OS;
+  const bool with_times = (A.keep_time || A.seal) && T.ok && !T.t.empty();
+  if (A.keep_time && !with_times) die("%s", TR("--keep-time needs a time column (CSV input)", "--keep-time には時刻の列が必要です（CSV 入力）"));
+  if (with_times) {
+    if (T.t.size() != V.raw.size()) die("%s", TR("internal error: time and value counts differ", "内部エラー: 時刻と値の数が違います"));
+    OS = splog_io::order_witness(T.t);
+    A.cfg.times = T.t.data(); A.cfg.ntimes = T.t.size();
+    A.cfg.outliers = OS.outliers.data(); A.cfg.noutliers = OS.outliers.size();
+  }
+  if (A.seal) {
+    A.cfg.seal = true;
+    Seal& S = A.cfg.seal_stats;
+    S.flags = with_times ? 3 : 0;
+    S.k = OS.outliers.size(); S.k_early = OS.k_early; S.max_late_ns = OS.max_late_ns;
+    S.backward = OS.backward; S.max_back_ns = OS.max_back_ns; S.t_min = OS.t_min; S.t_max = OS.t_max;
+  }
 
   // ---- write (to a temporary file, then rename)
   FileOut fo{nullptr};
@@ -700,7 +723,17 @@ int main(int argc0, char** argv0) {
     if (M.has_period) std::fprintf(rep, TR(" period %s", " 周期 %s"), splog_io::describe_period(M.period_s).c_str());
     std::fprintf(rep, "\n");
   }
-  if (T.ok && T.irregular) {
+  if (with_times) {
+    std::fprintf(rep, TR("  time stream: every point's time is stored (format v5); order outliers %zu (jumped ahead %" PRIu64 ", late %" PRIu64 ", largest lateness %.6g s), backward steps %" PRIu64 "\n",
+                         "  時刻列: 全点の時刻を保存（形式 v5）。順序の外れ %zu（先走り %" PRIu64 "、遅れ %" PRIu64 "、最大の遅れ %.6g 秒）、時刻が戻った箇所 %" PRIu64 "\n"),
+                 OS.outliers.size(), OS.k_early, static_cast<uint64_t>(OS.outliers.size()) - OS.k_early, double(OS.max_late_ns) / 1e9, OS.backward);
+  }
+  if (A.seal && enc.file_sha_ready()) {
+    std::fprintf(rep, TR("  sealed. file SHA-256 %s\n        Keep this value somewhere else (signature, timestamp service, ticket, Git); \"splog verify --expect\" checks the file against it.\n",
+                         "  封印しました。ファイルの SHA-256 %s\n        この値を別の場所（署名・タイムスタンプ・チケット・Git など）に残してください。\"splog verify --expect\" で照合できます。\n"),
+                 enc.file_sha_hex().c_str());
+  }
+  if (T.ok && T.irregular && !with_times) {
     std::fprintf(rep, TR("  note: %" PRIu32 " intervals differ from the period by 1%% or more (first just before index %" PRIu64 ", interval %+.6g s%s).\n",
                          "  注意: 時刻の間隔が周期から 1%% 以上ずれた箇所が %" PRIu32 " あります（最初は index %" PRIu64 " の直前で、間隔 %+.6g 秒%s）。\n"),
                  T.irregular, T.first_irr, double(T.first_irr_gap) / 1e9, T.nonmono ? TR("; time goes backwards somewhere", "。時刻が戻る箇所があります") : "");

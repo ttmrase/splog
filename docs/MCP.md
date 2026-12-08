@@ -19,6 +19,7 @@ calls the `splog` executable for every request and never loads a whole log into 
 | `splog_compare` | Differences between two logs, with the main cause and the ranges that changed. |
 | `splog_zoom` | Exact values of up to 2,000 points, with the anomaly flag of each point. |
 | `splog_check` | Exact values of up to 100 listed indexes (any spread). The agent re-reads every value it cites right before answering. |
+| `splog_verify` | Integrity and time order: CRCs, the seal of format v5 files, the order witness, and the file's SHA-256 (optionally compared with a value kept elsewhere). |
 | `splog_encode` | Converts a CSV/TSV/raw file into a new `.splg`. Only with `--allow-write`. |
 
 All tools except `splog_encode` are read-only. The server also sends instructions
