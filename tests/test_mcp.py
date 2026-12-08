@@ -158,6 +158,17 @@ print("[4] --files and --allow-write")
 c = Client("--files", "temp.splg,temp_b.splg", "--allow-write")
 c.init()
 tools = c.req("tools/list")["result"]["tools"]
+def bad_kw(x, path=""):     # schema keywords the Claude API rejects in tool definitions (found in the field: maxItems)
+    out = []
+    if isinstance(x, dict):
+        for k, v in x.items():
+            if k == "maxItems" or (k == "minItems" and v not in (0, 1)):
+                out.append(path + "/" + k)
+            out += bad_kw(v, path + "/" + k)
+    elif isinstance(x, list):
+        for i, v in enumerate(x): out += bad_kw(v, f"{path}[{i}]")
+    return out
+check(not any(bad_kw(t.get("inputSchema")) for t in tools), f"no schema keywords the API rejects {[bad_kw(t.get('inputSchema')) for t in tools]}")
 zs = [t for t in tools if t["name"] == "splog_zoom"][0]
 check(zs["inputSchema"]["properties"]["file"]["enum"] == ["temp.splg", "temp_b.splg"], "file enum when restricted")
 check(tools[-1]["name"] == "splog_encode" and not tools[-1]["annotations"]["readOnlyHint"], "encode listed with --allow-write")

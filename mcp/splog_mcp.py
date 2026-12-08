@@ -239,8 +239,8 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "type": "object",
                 "properties": {
                     "file": file_p,
-                    "indexes": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": MAX_CHECK,
-                                "description": T(lang, "indexes to read (0-based)", "読む index（0 始まり）")},
+                    "indexes": {"type": "array", "items": {"type": "integer"},   # no minItems/maxItems: the Claude API rejects them; checked in check()
+                                "description": T(lang, f"indexes to read (0-based), 1-{MAX_CHECK} of them", f"読む index（0 始まり）、1〜{MAX_CHECK} 個")},
                 },
                 "required": ["file", "indexes"],
                 "additionalProperties": False,
