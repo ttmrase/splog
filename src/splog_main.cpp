@@ -28,7 +28,7 @@
 #include <string>
 
 #ifndef SPLOG_VERSION
-#define SPLOG_VERSION "0.3.0"
+#define SPLOG_VERSION "0.3.1"
 #endif
 
 int splog_enc_main(int argc, char** argv);
@@ -127,7 +127,7 @@ int main(int argc0, char** argv0) {
   if (cmd == "encode") return splog_enc_main(argc - 1, argv + 1);
   if (cmd == "summary" || cmd == "compare" || cmd == "zoom" || cmd == "decode" || cmd == "verify") return splog_cli_main(argc, argv);
   if (cmd == "info" && argc == 3) return info(argv[2]);
-  if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (format v%d, zstd %s)\n", SPLOG_VERSION, splog::kVersion, ZSTD_versionString()); return 0; }
+  if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (format v%d; v%d with --keep-time/--seal; zstd %s)\n", SPLOG_VERSION, splog::kVersion, splog::kVersionMax, ZSTD_versionString()); return 0; }
   if (cmd == "help" || cmd == "--help" || cmd == "-h") { help(); return 0; }
   std::fprintf(stderr, TR("unknown command: %s\n\n", "知らないコマンドです: %s\n\n"), cmd.c_str());
   help();
