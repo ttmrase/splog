@@ -35,6 +35,7 @@
 #include "splog.hpp"
 #include "splog_io.hpp"
 #include "splog_platform.hpp"
+#include "splog_sha256.hpp"
 #include "splog_trend.hpp"
 
 #include <algorithm>
@@ -140,12 +141,45 @@ static double sigma_unit(const FileInfo& fi, double v) {
   return ulp_near(v, fi.dtype);
 }
 
+// Version 5: the stored time of every point, kept compactly for summary / compare (*_time fields).
+// A block whose times step by exactly the period keeps only its first time; other blocks keep all their times.
+// If the irregular blocks would need more than kMaxPool times, the cache gives up (times fall back to the axis rule).
+struct ExactTimes {
+  static constexpr size_t kMaxPool = size_t(8) << 20;   // 8M times = 64 MB
+  int64_t step = 0;
+  bool ok = true;
+  uint64_t total = 0;          // points covered
+  std::vector<int64_t> first;
+  std::vector<int32_t> slot;   // -1: regular
+  std::vector<int64_t> pool;
+  void add(uint32_t seq, const int64_t* t, uint32_t n) {
+    if (!ok) return;
+    if (seq != first.size()) { ok = false; return; }
+    bool reg = step > 0;
+    for (uint32_t i = 1; i < n && reg; ++i) reg = t[i] - t[i - 1] == step;
+    if (total % kBlock) { ok = false; return; }   // only the last block may be short
+    total += n;
+    first.push_back(t[0]);
+    if (reg) { slot.push_back(-1); return; }
+    if (pool.size() + kBlock > kMaxPool) { ok = false; return; }
+    slot.push_back(static_cast<int32_t>(pool.size() / kBlock));
+    pool.insert(pool.end(), t, t + n);
+    pool.resize((slot.back() + 1) * size_t(kBlock), 0);
+  }
+  bool has(uint64_t i) const { return ok && i < total; }
+  int64_t at(uint64_t i) const {
+    const size_t b = static_cast<size_t>(i / kBlock), r = static_cast<size_t>(i % kBlock);
+    return slot[b] < 0 ? first[b] + static_cast<int64_t>(r) * step : pool[static_cast<size_t>(slot[b]) * kBlock + r];
+  }
+};
+
 // Time axis (version 4). Time of point i = start + i x period
 struct TimeAxis {
   bool start = false, period = false, naive = true;
   int64_t t0 = 0; double p = 0; int off = 0, frac = 0;
   uint32_t irregular = 0; uint64_t first_irregular = 0;
   int na = 0; uint64_t aidx[SeriesMeta::kAnchors] = {}; int64_t ans[SeriesMeta::kAnchors] = {};
+  const ExactTimes* ex = nullptr;   // version 5: stored times (used when set and covering the index)
   void init(const FileInfo& fi) {
     *this = TimeAxis{};
     if (!fi.has_meta) return;
@@ -156,21 +190,96 @@ struct TimeAxis {
     for (int k = 0; k < na; ++k) { aidx[k] = m.anchor_index[k]; ans[k] = m.anchor_ns[k]; }
     frac = splog_io::frac_digits_for(period ? p : 1.0, t0);
   }
-  bool has_time() const { return start && period; }
+  bool has_time() const { return (start && period) || (ex && ex->ok); }
   // Time (ns). Advances by the period from the previous anchor (the real time of the point after a time jump)
   int64_t ns_at(uint64_t i, int upto = -1) const {
+    if (ex && upto < 0 && ex->has(i)) return ex->at(i);
     uint64_t bi = 0; int64_t bt = t0;
     const int lim = upto < 0 ? na : upto;
     for (int k = 0; k < lim; ++k) if (aidx[k] <= i) { bi = aidx[k]; bt = ans[k]; }
     return bt + static_cast<int64_t>(std::llround(double(i - bi) * p * 1e9));
   }
-  std::string at(uint64_t i) const { return splog_io::format_iso(ns_at(i), off, naive, frac); }
-  bool approx_after(uint64_t end) const { return irregular > static_cast<uint32_t>(na) && first_irregular > 0 && end > first_irregular; }
+  std::string at(uint64_t i) const {
+    const int64_t t = ns_at(i);
+    int digits = frac;
+    if (ex && ex->has(i)) { int64_t f = t % 1000000000LL; if (f < 0) f = -f; digits = std::max(frac, f == 0 ? 0 : f % 1000000 == 0 ? 3 : f % 1000 == 0 ? 6 : 9); }
+    return splog_io::format_iso(t, off, naive, digits);
+  }
+  bool approx_after(uint64_t end) const { return !(ex && ex->ok) && irregular > static_cast<uint32_t>(na) && first_irregular > 0 && end > first_irregular; }
   // appends ,"key":"time" (does nothing without a time axis)
   void put(Out& o, const char* key, uint64_t i) const { if (has_time()) { o.f(",\"%s\":", key); o.str(at(i)); } }
   void put_dur(Out& o, const char* key, uint64_t n) const { if (period) { o.f(",\"%s\":", key); o.num(double(n) * p); } }
 };
 
+// Version 5 time records: the real time of every point of one block (filled by the extension handler while reading)
+struct BlockTimes {
+  int64_t seq = -1; uint32_t n = 0;
+  int64_t t[kBlock] = {};
+  static void on_ext(void* u, const ExtRec& r) {
+    if (r.type != kExtTime) return;
+    BlockTimes* b = static_cast<BlockTimes*>(u);
+    b->seq = r.seq; b->n = r.n;
+    std::memcpy(b->t, r.times, sizeof(int64_t) * r.n);
+  }
+  bool has(uint64_t i) const { return seq >= 0 && i / kBlock == static_cast<uint64_t>(seq) && i % kBlock < n; }
+  int64_t at(uint64_t i) const { return t[i % kBlock]; }
+};
+// exact time text: fraction digits are the larger of the file's usual digits and what this value needs
+static std::string iso_exact(int64_t ns, const TimeAxis& ta) {
+  int64_t f = ns % 1000000000LL; if (f < 0) f = -f;
+  const int need = f == 0 ? 0 : f % 1000000 == 0 ? 3 : f % 1000 == 0 ? 6 : 9;
+  return splog_io::format_iso(ns, ta.off, ta.naive, std::max(need, ta.frac));
+}
+
+// Version 5 order check over the time records (used by verify, and by summary for its "order" section).
+struct VerifyState {
+  bool has_seal = false; Seal seal{}; uint64_t seal_off = 0;
+  int64_t pend_seq = -1; uint32_t pend_n = 0;
+  uint64_t trec = 0, base = 0;
+  bool time_ok = true;          // every block had its time record, in order, with the right n
+  std::string time_problem;
+  // order
+  bool have_kept = false, have_prev = false; int64_t M = 0, prev = 0;
+  uint64_t k = 0, k_early = 0, backward = 0;
+  int64_t max_late = 0, max_back = 0, tmin = 0, tmax = 0;
+  bool witness_ok = true; int64_t first_violation = -1;
+  std::vector<int64_t> late;    // lateness of each late outlier (for --tolerance)
+  struct Item { uint64_t index; int64_t t; bool early; int64_t late_ns; };
+  std::vector<Item> listed; size_t max_list = 20;
+  int64_t tol = -1;
+  static void on_ext(void* u, const ExtRec& r) {
+    VerifyState* v = static_cast<VerifyState*>(u);
+    if (r.type == kExtSeal) { v->has_seal = true; v->seal = r.seal; v->seal_off = r.offset; return; }
+    if (r.type != kExtTime) return;
+    if (static_cast<uint64_t>(r.seq) != v->trec || v->pend_seq >= 0) {
+      if (v->time_ok) { char b[128]; std::snprintf(b, sizeof b, "time record %u out of place (expected %" PRIu64 ")", r.seq, v->trec); v->time_problem = b; }
+      v->time_ok = false;
+    }
+    v->pend_seq = r.seq; v->pend_n = r.n; ++v->trec;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < r.n; ++i) {
+      const uint64_t gi = v->base + i;
+      const int64_t t = r.times[i];
+      if (gi == 0) { v->tmin = v->tmax = t; }
+      v->tmin = std::min(v->tmin, t); v->tmax = std::max(v->tmax, t);
+      if (v->have_prev && t < v->prev) { ++v->backward; v->max_back = std::max(v->max_back, splog_io::sat_diff(v->prev, t)); }
+      v->prev = t; v->have_prev = true;
+      const bool out = w < r.n_out && r.outpos[w] == i;
+      if (out) {
+        ++w; ++v->k;
+        const bool early = !(v->have_kept && t < v->M);
+        int64_t ln = 0;
+        if (early) ++v->k_early;
+        else { ln = splog_io::sat_diff(v->M, t); v->max_late = std::max(v->max_late, ln); v->late.push_back(ln); }
+        if (v->listed.size() < v->max_list) v->listed.push_back({gi, t, early, ln});
+      } else {
+        if (v->have_kept && t < v->M && v->witness_ok) { v->witness_ok = false; v->first_violation = static_cast<int64_t>(gi); }
+        if (!v->have_kept || t > v->M) v->M = t;
+        v->have_kept = true;
+      }
+    }
+  }
+};
 // ------------------------------------------------------------------ analysis (shared by summary and compare)
 struct Opt {
   uint32_t merge_gap = 0;
@@ -199,6 +308,14 @@ struct Analysis {
   FileInfo fi{};
   VT vt{};
   TimeAxis ta{};
+  ExactTimes ex{};          // version 5: stored times
+  VerifyState ord{};        // version 5: order outliers from the time records
+  static void on_ext(void* u, const ExtRec& r) {
+    auto* a = static_cast<Analysis*>(u);
+    if (r.type == kExtTime) { a->ex.add(r.seq, r.times, r.n); a->ord.base = static_cast<uint64_t>(r.seq) * kBlock; }
+    VerifyState::on_ext(&a->ord, r);
+    if (r.type == kExtTime) a->ord.pend_seq = -1;   // summary does not pair records with blocks (verify does)
+  }
   Status st = Status::Ok, end_st = Status::Ok;
   Fail stop_reason = Fail::None;
   bool stopped = false;               // stopped early because of corruption
@@ -262,6 +379,11 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
   const DType dt = a.fi.dtype;
   sd.set_corrupt_handler(on_corrupt, &a);
   sd.set_verify_a(opt.verify_a);
+  if (a.fi.has_time_records()) {
+    a.ord.max_list = 5;
+    a.ex.step = a.ta.period ? static_cast<int64_t>(std::llround(a.ta.p * 1e9)) : 0;
+    sd.set_ext_handler(Analysis::on_ext, &a);
+  }
 
   std::vector<std::pair<uint64_t, uint32_t>> pend;
   pend.reserve(kBlock);
@@ -328,6 +450,10 @@ static bool analyze(const std::string& path, const Opt& opt, Analysis& a, Stream
             a.seen = base + h.n;
           }, &idx);
   close_ev();
+  if (a.fi.has_time_records()) {
+    sd.set_ext_handler(nullptr, nullptr);   // later reads (post_analyze) must not feed the cache again
+    if (a.ex.ok && !a.ex.first.empty()) a.ta.ex = &a.ex;
+  }
   a.st = sd.status();
   a.end_st = reached_end ? sd.end_status() : sd.status();
   a.trailer_ok = sd.trailer_ok();
@@ -816,7 +942,8 @@ static void put_series(Out& o, const Analysis& a) {
   o.raw("{\"start\":"); if (t.start) o.str(t.at(0)); else o.raw("null");
   o.raw(",\"period_s\":"); if (t.period) o.f("%.15g", t.p); else o.raw("null");
   if (t.period) { o.raw(",\"period\":"); o.str(splog_io::describe_period(t.p)); }
-  if (t.has_time() && a.seen) { o.raw(",\"end\":"); o.str(t.at(a.seen)); }
+  if (t.ex && t.ex->ok && a.seen) { o.raw(",\"last_time\":"); o.str(t.at(a.seen - 1)); }
+  else if (t.has_time() && a.seen) { o.raw(",\"end\":"); o.str(t.at(a.seen)); }
   if (t.period && a.seen) { o.raw(",\"total_duration_s\":"); o.num(double(a.seen) * t.p); }
   o.f(",\"irregular_intervals\":%" PRIu32, t.irregular);
   if (t.has_time() && t.na) {   // time jump: difference between the real time at that point and the time expected from the period
@@ -831,6 +958,7 @@ static void put_series(Out& o, const Analysis& a) {
     o.raw("]");
   }
   if (t.approx_after(UINT64_MAX)) o.f(",\"times_approximate_from_index\":%" PRIu64, t.first_irregular);
+  if (t.ex && t.ex->ok) { o.raw(",\"exact_times\":true,\"rule\":\"exact: the file stores every point's time (format v5); every *_time is the stored time of that index\"}}"); return; }
   o.raw(",\"rule\":\"time of index i = start + i * period_s");
   if (t.na) o.raw(", restarting at each time_jumps entry (its recorded time); jump_s = recorded time - time expected from the period");
   if (t.approx_after(UINT64_MAX)) o.raw("; more irregular intervals than recorded jumps, so times from times_approximate_from_index on may be off");
@@ -881,6 +1009,22 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   put_series(o, a);
   o.raw(",");
   put_health(o, a);
+  if (a.fi.has_time_records()) {   // version 5: order of the stored times (from the time records; splog verify also checks the seal)
+    const VerifyState& v = a.ord;
+    o.f(",\"order\":{\"exact_times\":%s,\"sealed\":%s,\"outliers\":%" PRIu64 ",\"jumped_ahead\":%" PRIu64 ",\"late\":%" PRIu64 ",\"max_lateness_s\":",
+        a.ta.ex ? "true" : "false", a.fi.sealed() ? "true" : "false", v.k, v.k_early, v.k - v.k_early);
+    o.num(double(v.max_late) / 1e9);
+    o.f(",\"backward_steps\":%" PRIu64 ",\"witness_ok\":%s,\"first_outliers\":[", v.backward, v.witness_ok ? "true" : "false");
+    for (size_t i = 0; i < v.listed.size(); ++i) {
+      const auto& it = v.listed[i];
+      if (i) o.raw(",");
+      o.f("{\"index\":%" PRIu64 ",\"time\":", it.index); o.str(iso_exact(it.t, a.ta));
+      o.f(",\"kind\":\"%s\"", it.early ? "jumped_ahead" : "late");
+      if (!it.early) { o.raw(",\"lateness_s\":"); o.num(double(it.late_ns) / 1e9); }
+      o.raw("}");
+    }
+    o.raw("],\"note\":\"outliers: points whose stored time breaks the time order (the fewest such points); run splog verify for the full list and the seal check\"}");
+  }
   o.raw(",\"detector\":"); put_detector(o, a);
   // global
   o.f(",\"global\":{\"blocks\":%zu,\"samples\":%" PRIu64 ",\"stats_available\":%s", a.blocks.size(), a.valid, a.stats ? "true" : "false");
@@ -1241,6 +1385,12 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
   const uint64_t avail = idx.total;   // points confirmed by the headers
   std::vector<uint32_t> val(count);
   std::vector<uint8_t> flag(count, 0), have(count, 0);
+  const bool exact = a.fi.has_time_records();
+  std::vector<int64_t> rtime(exact ? count : 0);
+  std::vector<uint8_t> rtime_ok(exact ? count : 0, 0);
+  static BlockTimes bt;
+  bt.seq = -1;
+  if (exact) sd.set_ext_handler(BlockTimes::on_ext, &bt);
   struct Bad { uint64_t block, s, e; Fail r; };
   std::vector<Bad> bad;
   Status st = Status::Ok;
@@ -1261,9 +1411,13 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
       continue;
     }
     std::memset(have.data() + (s - start), 1, got);
+    if (exact)
+      for (uint64_t i = s; i < s + got; ++i)
+        if (bt.has(i)) { rtime[i - start] = bt.at(i); rtime_ok[i - start] = 1; }
     if (got < e - s) { if (st == Status::Ok) st = sd.status() == Status::Ok ? Status::Ok : sd.status(); break; }   // end of data
   }
   if (ist == Status::Corrupt && st == Status::Ok && end > avail) st = Status::Corrupt;
+  sd.set_ext_handler(nullptr, nullptr);
   uint64_t nret = 0;
   for (uint64_t i = 0; i < count; ++i) nret += have[i];
   // real end of the data (if the range sticks out)
@@ -1274,12 +1428,25 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
     o.f("# schema_version=1 command=zoom start=%" PRIu64 " end=%" PRIu64 " status=%s returned=%" PRIu64 "\n", start, end, status_name(st), nret);
     if (a.fi.has_config) o.f("# detector k=%g adaptive=%d sigma0_raw=%.9g M=%u L=%u step_rule=%g\n", a.fi.k, a.fi.adaptive, a.fi.sigma0, a.fi.M, a.fi.L, a.fi.step_rule);
     if (a.vt.sc) o.f("# value = stored integer * 10^%d (values below are already scaled)\n", a.vt.sc);
-    if (a.ta.has_time()) o.f("# time start=%s period_s=%.15g (time of index i = file start + i * period_s)\n", a.ta.at(start).c_str(), a.ta.p);
+    if (exact) o.raw("# time: exact (stored time of every row)\n");
+    else if (a.ta.has_time()) o.f("# time start=%s period_s=%.15g (time of index i = file start + i * period_s)\n", a.ta.at(start).c_str(), a.ta.p);
     for (auto& x : bad) o.f("# corrupt block=%" PRIu64 " start=%" PRIu64 " end=%" PRIu64 " reason=%s\n", x.block, x.s, x.e, fail_name(x.r));
-    o.raw(dt == DType::F32 ? "index,value,bits,is_anomaly\n" : "index,value,is_anomaly\n");
+    o.raw(exact ? (dt == DType::F32 ? "index,time,value,bits,is_anomaly\n" : "index,time,value,is_anomaly\n")
+                : (dt == DType::F32 ? "index,value,bits,is_anomaly\n" : "index,value,is_anomaly\n"));
     for (uint64_t i = 0; i < count; ++i) {
       if (!have[i]) continue;
       uint32_t r = val[i];
+      if (exact) {   // "index,time,..." : print index and time, then the value columns without the index
+        o.f("%" PRIu64 ",%s,", start + i, rtime_ok[i] ? iso_exact(rtime[i], a.ta).c_str() : "");
+        if (dt == DType::F32) {
+          float x; std::memcpy(&x, &r, 4);
+          if (std::isnan(x)) o.f("NaN,0x%08x,%d\n", r, flag[i]);
+          else if (std::isinf(x)) o.f("%s,0x%08x,%d\n", x > 0 ? "Inf" : "-Inf", r, flag[i]);
+          else o.f("%s,0x%08x,%d\n", splog_io::shortest_float(x).c_str(), r, flag[i]);
+        } else if (a.vt.sc) o.f("%s,%d\n", splog_io::scaled_int_str(static_cast<int32_t>(r), a.vt.sc).c_str(), flag[i]);
+        else o.f("%" PRId32 ",%d\n", static_cast<int32_t>(r), flag[i]);
+        continue;
+      }
       if (dt == DType::F32) {
         float x; std::memcpy(&x, &r, 4);
         if (std::isnan(x)) o.f("%" PRIu64 ",NaN,0x%08x,%d\n", start + i, r, flag[i]);
@@ -1298,7 +1465,20 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
   if (end > data_end && ist == Status::Ok) o.f(",\"data_end\":%" PRIu64, data_end);
   if (a.vt.sc) o.f(",\"scale_exp\":%d", a.vt.sc);
   if (a.fi.has_meta && a.fi.meta.unit[0]) { o.raw(",\"unit\":"); o.str(a.fi.meta.unit); }
-  if (a.ta.has_time()) {   // row time = start_time + (index - start) x period_s
+  if (exact) {   // format v5: the real time of every row
+    bool any = false;
+    for (uint64_t i = 0; i < count; ++i) if (have[i] && rtime_ok[i]) { o.raw(",\"start_time\":"); o.str(iso_exact(rtime[i], a.ta)); any = true; break; }
+    o.raw(",\"time_rule\":\"exact: row_times[k] is the stored time of rows[k]\",\"row_times\":[");
+    bool f1 = true;
+    for (uint64_t i = 0; i < count; ++i) {
+      if (!have[i]) continue;
+      if (!f1) o.raw(",");
+      f1 = false;
+      if (rtime_ok[i]) o.str(iso_exact(rtime[i], a.ta)); else o.raw("null");
+    }
+    o.raw("]");
+    (void)any;
+  } else if (a.ta.has_time()) {   // row time = start_time + (index - start) x period_s
     o.raw(",\"start_time\":"); o.str(a.ta.at(start));
     o.f(",\"period_s\":%.15g", a.ta.p);
     o.raw(",\"time_rule\":\"time of row = start_time + (index - start) * period_s (restart at time_jump_in_range if present)\"");
@@ -1368,13 +1548,17 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
   const Status ist = sd.status();
   const uint64_t avail = idx.total;
   if (!has_range) { start = 0; count = avail; }
+  static BlockTimes bt;
+  const bool exact = fi.has_time_records();   // format v5: every point's real time is stored
+  bt.seq = -1;
+  if (exact) sd.set_ext_handler(BlockTimes::on_ext, &bt);
   const uint64_t end = start + count;
   FILE* out = stdout;
   if (!outp.empty() && outp != "-") { out = splog_platform::u8fopen(outp, "wb"); if (!out) { std::fprintf(stderr, TR("cannot create %s\n", "作れません: %s\n"), outp.c_str()); std::fclose(src.f); return 2; } }
   const bool csv = fmt == "csv";
   std::string line;
   if (csv) {
-    line = ta.has_time() ? "index,time,value\n" : "index,value\n";
+    line = ta.has_time() || exact ? "index,time,value\n" : "index,value\n";
     std::fwrite(line.data(), 1, line.size(), out);
   }
   static uint32_t val[kBlock];
@@ -1404,7 +1588,10 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
         char nb[32];
         int n = std::snprintf(nb, sizeof nb, "%" PRIu64 ",", i);
         buf.append(nb, static_cast<size_t>(n));
-        if (ta.has_time()) { buf += ta.at(i); buf += ','; }
+        if (exact) {
+          if (!bt.has(i)) { std::fprintf(stderr, TR("time record missing for index %" PRIu64 "\n", "index %" PRIu64 " の時刻レコードがありません\n"), i); rc = 1; buf += ','; }
+          else { buf += iso_exact(bt.at(i), ta); buf += ','; }
+        } else if (ta.has_time()) { buf += ta.at(i); buf += ','; }
         if (vt.dt == DType::I32) {
           if (vt.sc) buf += splog_io::scaled_int_str(static_cast<int32_t>(r), vt.sc);
           else { n = std::snprintf(nb, sizeof nb, "%" PRId32, static_cast<int32_t>(r)); buf.append(nb, static_cast<size_t>(n)); }
@@ -1435,11 +1622,148 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
     if (got < e - s) { if (sd.status() != Status::Ok) rc = 1; break; }
   }
   flush();
+  sd.set_ext_handler(nullptr, nullptr);
   std::fclose(src.f);
   if (out != stdout && std::fclose(out) != 0) { std::fprintf(stderr, "%s", TR("write failed\n", "書き出しに失敗しました\n")); return 2; }
   if (out == stdout) std::fflush(stdout);
   std::fprintf(stderr, TR("decoded %" PRIu64 " points\n", "%" PRIu64 " 点を復元しました\n"), written);
   return rc;
+}
+
+
+// ------------------------------------------------------------------ verify (format v5 seal and order witness)
+// Reads every block (all CRCs), every time record and the seal, then:
+//   - recomputes the SHA-256 of the bytes before the seal and compares it with the seal (content_sha256_ok)
+//   - checks the order witness: with the listed outliers removed, the times never decrease (n - k - 1 comparisons)
+//   - recomputes the order statistics and compares them with the seal (stats_match)
+//   - computes the SHA-256 of the whole file; --expect HEX compares it with a value kept elsewhere
+// --tolerance DUR also counts the outliers that are late by more than DUR (outliers within DUR are only reordered a little).
+static bool sha_file(FILE* f, uint64_t upto, bool all, uint8_t out[32]) {
+  if (std::fseek(f, 0, SEEK_SET) != 0) return false;
+  Sha256 h;
+  static char buf[1 << 16];
+  uint64_t done = 0;
+  for (;;) {
+    size_t want = sizeof buf;
+    if (!all) { if (done >= upto) break; want = static_cast<size_t>(std::min<uint64_t>(want, upto - done)); }
+    size_t r = std::fread(buf, 1, want, f);
+    if (r == 0) break;
+    h.update(buf, r); done += r;
+  }
+  if (std::ferror(f) || (!all && done != upto)) return false;
+  h.final(out);
+  return true;
+}
+static int verify_cmd(const std::string& path, int64_t tol_ns, const std::string& expect, size_t max_list, StreamDecoder& sd, Out& o) {
+  FileSrc src; src.f = splog_platform::u8fopen(path, "rb");
+  if (!src.f) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), path.c_str()); return 2; }
+  std::setvbuf(src.f, g_vbuf[0], _IOFBF, sizeof g_vbuf[0]);
+  std::vector<std::string> problems;
+  o.raw("{\"schema_version\":1,\"command\":\"verify\",\"file\":"); o.str(path);
+  if (!sd.open(src.reader())) {
+    std::fclose(src.f);
+    o.f(",\"status\":\"corrupt\",\"reason\":\"%s\",\"verdict\":\"failed\"}", fail_name(sd.fail_reason()));
+    return 1;
+  }
+  const FileInfo fi = sd.info();
+  TimeAxis ta; ta.init(fi);
+  static VerifyState v;
+  v = VerifyState{};
+  v.tol = tol_ns; v.max_list = max_list;
+  sd.set_ext_handler(VerifyState::on_ext, &v);
+  sd.set_corrupt_handler(nullptr, nullptr);
+  uint64_t points = 0, blocks = 0;
+  sd.decode_blocks([&](uint64_t base, const uint32_t*, uint32_t n) {
+    if (fi.has_time_records()) {
+      if (v.pend_seq != static_cast<int64_t>(blocks) || v.pend_n != n) {
+        if (v.time_ok) { char b[128]; std::snprintf(b, sizeof b, "block %" PRIu64 " has no matching time record", blocks); v.time_problem = b; }
+        v.time_ok = false;
+      }
+      v.pend_seq = -1;
+    }
+    points = base + n; ++blocks; v.base = points;
+  });
+  sd.set_ext_handler(nullptr, nullptr);
+  const Status st = sd.status();
+  if (fi.has_time_records() && v.trec != blocks && v.time_ok) { v.time_ok = false; v.time_problem = "time record without a block"; }
+  o.f(",\"format_version\":%d,\"status\":\"%s\"", fi.version, status_name(st));
+  if (st != Status::Ok) { problems.push_back(std::string("file is ") + status_name(st) + (st == Status::Corrupt ? std::string(" (") + fail_name(sd.fail_reason()) + ")" : "")); }
+  o.f(",\"points\":%" PRIu64 ",\"blocks\":%" PRIu64, points, blocks);
+  // whole-file hash (for comparing with a value kept elsewhere)
+  uint8_t fsha[32];
+  const bool fsha_ok = sha_file(src.f, 0, true, fsha);
+  if (fsha_ok) { o.raw(",\"file_sha256\":"); o.str(Sha256::hex(fsha)); }
+  if (!expect.empty()) {
+    std::string e = expect;
+    for (auto& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool match = fsha_ok && e == Sha256::hex(fsha);
+    o.f(",\"expect\":{\"given\":true,\"match\":%s}", match ? "true" : "false");
+    if (!match) problems.push_back("file SHA-256 differs from --expect");
+  }
+  // seal
+  o.f(",\"sealed\":%s", fi.sealed() ? "true" : "false");
+  if (fi.sealed()) {
+    o.raw(",\"seal\":{");
+    if (!v.has_seal) { o.raw("\"present\":false}"); problems.push_back("header says sealed but no seal record was read"); }
+    else {
+      uint8_t csha[32];
+      const bool cok = sha_file(src.f, v.seal_off, false, csha) && std::memcmp(csha, v.seal.sha, 32) == 0;
+      o.f("\"present\":true,\"content_sha256\":"); o.str(Sha256::hex(v.seal.sha));
+      o.f(",\"content_sha256_ok\":%s", cok ? "true" : "false");
+      if (!cok) problems.push_back("bytes before the seal do not match the seal's SHA-256");
+      bool sm = v.seal.total == points;
+      if (v.seal.flags & 2)
+        sm = sm && v.seal.k == v.k && v.seal.k_early == v.k_early && v.seal.max_late_ns == v.max_late && v.seal.backward == v.backward &&
+             v.seal.max_back_ns == v.max_back && v.seal.t_min == v.tmin && v.seal.t_max == v.tmax;
+      o.f(",\"stats_match\":%s}", sm ? "true" : "false");
+      if (!sm) problems.push_back("order statistics in the seal differ from the data");
+    }
+  }
+  // time stream and order
+  o.f(",\"time_stream\":{\"present\":%s", fi.has_time_records() ? "true" : "false");
+  if (fi.has_time_records()) {
+    o.f(",\"records\":%" PRIu64 ",\"complete\":%s", v.trec, v.time_ok ? "true" : "false");
+    if (!v.time_ok) { o.raw(",\"problem\":"); o.str(v.time_problem); problems.push_back(v.time_problem); }
+  }
+  o.raw("}");
+  if (fi.has_time_records() && points > 0) {
+    o.f(",\"order\":{\"outliers\":%" PRIu64 ",\"jumped_ahead\":%" PRIu64 ",\"late\":%" PRIu64 ",\"max_lateness_s\":", v.k, v.k_early, v.k - v.k_early);
+    o.num(double(v.max_late) / 1e9);
+    o.f(",\"backward_steps\":%" PRIu64 ",\"max_backward_s\":", v.backward); o.num(double(v.max_back) / 1e9);
+    o.raw(",\"first_time\":"); o.str(iso_exact(v.tmin, ta)); o.raw(",\"last_time\":"); o.str(iso_exact(v.tmax, ta));
+    o.f(",\"witness_ok\":%s", v.witness_ok ? "true" : "false");
+    if (!v.witness_ok) { o.f(",\"first_violation\":%" PRId64, v.first_violation); problems.push_back("order witness does not hold"); }
+    if (tol_ns >= 0) {
+      uint64_t beyond = v.k_early;
+      for (int64_t x : v.late) if (x > tol_ns) ++beyond;
+      o.raw(",\"tolerance_s\":"); o.num(double(tol_ns) / 1e9);
+      o.f(",\"outliers_beyond_tolerance\":%" PRIu64, beyond);
+    }
+    o.raw(",\"claim\":");
+    char cb[256];
+    std::snprintf(cb, sizeof cb, "with the %" PRIu64 " listed outliers removed, the stored times never decrease", v.k);
+    o.str(cb);
+    o.raw(",\"listed\":[");
+    for (size_t i = 0; i < v.listed.size(); ++i) {
+      const auto& it = v.listed[i];
+      if (i) o.raw(",");
+      o.f("{\"index\":%" PRIu64 ",\"time\":", it.index); o.str(iso_exact(it.t, ta));
+      o.f(",\"kind\":\"%s\"", it.early ? "jumped_ahead" : "late");
+      if (!it.early) { o.raw(",\"lateness_s\":"); o.num(double(it.late_ns) / 1e9); }
+      o.raw("}");
+    }
+    o.f("],\"listed_all\":%s}", v.listed.size() == v.k ? "true" : "false");
+  }
+  std::fclose(src.f);
+  o.raw(",\"problems\":[");
+  for (size_t i = 0; i < problems.size(); ++i) { if (i) o.raw(","); o.str(problems[i]); }
+  o.raw("]");
+  const bool ok = problems.empty();
+  o.f(",\"verdict\":\"%s\"", ok ? "ok" : "failed");
+  if (ok && !fi.sealed()) o.raw(",\"note\":\"not sealed: only the CRC checks and (if present) the time stream were verified; CRCs do not protect against deliberate edits\"");
+  if (ok && fi.sealed() && expect.empty()) o.raw(",\"note\":\"the seal shows the file is self-consistent; to detect a rewritten file, compare file_sha256 with a copy kept elsewhere (--expect)\"");
+  o.raw("}");
+  return ok ? 0 : 1;
 }
 
 // ------------------------------------------------------------------ main
@@ -1450,6 +1774,7 @@ static void usage() {
                "  splog-cli compare <a> <b> [--strict] [--merge-gap n] [--no-verify-a] [--timing]\n"
                "  splog-cli zoom <file> (--start i --count n | --center i --window w) [--json|--csv] [--timing]\n"
                "  splog-cli decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
+               "  splog-cli verify <file> [--expect SHA256] [--tolerance 500ms] [--list N]\n"
                "%s", TR("exit: 0 ok, 1 file truncated/corrupt (output still written), 2 usage/IO error, 3 compare --strict config mismatch\n",
                        "終了コード: 0 成功、1 ファイルが切れている・壊れている（出力は書く）、2 使い方・入出力の誤り、3 compare --strict で設定が違う\n"));
 }
@@ -1470,7 +1795,9 @@ int main(int argc0, char** argv0) {
   std::vector<std::string> pos;
   Opt opt;
   bool csv = false, has_start = false, has_center = false;
-  std::string dfmt = "csv", outp;
+  std::string dfmt = "csv", outp, expect;
+  int64_t tol_ns = -1;
+  size_t max_list = 20;
   uint64_t start = 0, count = 0, center = 0, window = 0;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -1498,6 +1825,14 @@ int main(int argc0, char** argv0) {
     else if (a == "--json") csv = false;
     else if (a == "--format") { if (i + 1 >= argc) { usage(); return 2; } dfmt = argv[++i]; }
     else if (a == "--out") { if (i + 1 >= argc) { usage(); return 2; } outp = argv[++i]; }
+    else if (a == "--expect") { if (i + 1 >= argc) { usage(); return 2; } expect = argv[++i]; }
+    else if (a == "--list") max_list = next();
+    else if (a == "--tolerance") {
+      if (i + 1 >= argc) { usage(); return 2; }
+      double sec;
+      if (!splog_io::parse_period(argv[++i], sec) && std::string(argv[i]) != "0") { std::fprintf(stderr, TR("cannot read --tolerance: %s (e.g. 500ms, 2s)\n", "--tolerance を読めません: %s（例: 500ms, 2s）\n"), argv[i]); return 2; }
+      tol_ns = std::string(argv[i]) == "0" ? 0 : static_cast<int64_t>(std::llround(sec * 1e9));
+    }
     else if (a.size() > 1 && a[0] == '-' && a[1] == '-') { std::fprintf(stderr, TR("unknown option %s\n", "知らないオプションです: %s\n"), a.c_str()); usage(); return 2; }
     else pos.push_back(a);
   }
@@ -1524,6 +1859,8 @@ int main(int argc0, char** argv0) {
     if (count == 0 || count > (uint64_t(1) << 26)) { std::fprintf(stderr, "%s", TR("count must be 1..67108864\n", "count は 1〜67108864 です\n")); return 2; }
     double ms = 0;
     rc = zoom(pos[0], start, count, csv, sd, o, ms);
+  } else if (cmd == "verify" && pos.size() == 1) {
+    rc = verify_cmd(pos[0], tol_ns, expect, max_list, sd, o);
   } else if (cmd == "decode" && pos.size() == 1) {
     if (dfmt != "csv" && dfmt != "raw" && dfmt != "raw-src") { usage(); return 2; }
     if (has_start && count == 0) { std::fprintf(stderr, "%s", TR("--count must be >= 1\n", "--count は 1 以上です\n")); return 2; }

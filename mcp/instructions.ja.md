@@ -16,6 +16,10 @@
 - series に、元の型・単位（unit）・名前・時間軸（time_axis）がある。値は実際の値（単位つき）として読む。
 - 時間軸があるファイルでは、位置に *_time（ISO 8601）、長さに duration_s が付く。回答では index と一緒に時刻も書く。時刻は自分で計算せず、ツールが返した *_time をそのまま使う。zoom の行の時刻を計算する必要があるときは start_time + (index − start) × period_s だが、time_jump_in_range があればその点（記録された実際の時刻）から数え直す（time_rule に書いてある）。times_approximate_from_index があれば、その index から先の時刻は近似。
 
+## 全点の時刻を持つファイル（形式 v5）
+- series.time_axis に exact_times: true があれば、すべての *_time と zoom の row_times は保存された時刻そのもの。そのまま使う。
+- summary に order があり outliers が 1 以上なら、値の異常とは別に「時刻の記録の乱れ」として報告する（件数、jumped_ahead / late、max_lateness_s、first_outliers の index と時刻）。完全性と全件の一覧は splog_verify を 1 回呼んで確かめる。splog_verify に expect を渡して一致しない限り、「改ざんされていない」とは書かない。
+
 ## 判断の注意（必ず守る）
 - 「異常が増えた区間」は detected_anomalies.anomaly_rate_by_decile（各区間の異常率 = 件数 ÷ 点数）で判断する。anomaly_share_by_decile は「全異常のうちその区間に入る割合」で合計が 1 になる別物なので、異常率として書かない。
 - 異常率の増加を張り付き値のせいにする前に、anomaly_rate_by_decile_excluding_stuck（張り付き候補を除いた異常率）を見る。これも上がっていれば、張り付き値とは別にスパイクなども増えているので、別の現象として報告する。

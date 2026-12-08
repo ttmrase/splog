@@ -45,6 +45,8 @@
 #endif
 #include <zstd.h>
 
+#include "splog_sha256.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -74,6 +76,17 @@ constexpr uint32_t kTrailer = 24;          // version 2 trailer: magic, block co
 constexpr uint32_t kTrailerMagic = 0x454C5053u;   // "SPLE" (cannot collide with a block's n <= 4096)
 constexpr uint32_t kMagic = 0x474C5053u;   // "SPLG"
 constexpr uint8_t kVersion = 4;           // version written by default (1-3 can also be read and written)
+constexpr uint8_t kVersionMax = 5;        // version 5 = version 4 + extension records (time stream, order witness, seal)
+// Version 5 extension record (32 B header + payload). Placed before the block it belongs to, and the seal just before the trailer.
+//   0 "SPLX", 4 type (1 time, 2 seal), 5 flags (bit0 payload stored uncompressed), 6 reserved u16,
+//   8 seq (block number; for the seal, the block count), 12 n (points in the block), 16 n_out (order outliers in the block),
+//   20 payload length, 24 CRC32C of the payload, 28 CRC32C of bytes 0-27
+constexpr uint32_t kExtMagic = 0x584C5053u;   // "SPLX" (cannot collide with a block's n <= 4096)
+constexpr uint32_t kExtHeader = 32;
+constexpr uint8_t kExtTime = 1, kExtSeal = 2;
+constexpr uint32_t kSealLen = 104;            // seal payload length (version 1 of the seal)
+// file header byte 41 (version 5): bit0 time records present, bit1 sealed
+constexpr uint8_t kExtFlagTime = 1, kExtFlagSeal = 2;
 
 // ------------------------------------------------------------------ CRC32C (Castagnoli)
 // The software version is slice-by-8 (the 8 KiB table is generated statically by constexpr, no allocation).
@@ -220,13 +233,16 @@ struct FileInfo {
   int det_ver = 1;       // detector rules: 1 = v0.1 (float32 compared as order-preserving integers), 2 = v0.2 (see SepConfig)
   bool has_meta = false;
   SeriesMeta meta{};
+  uint8_t ext = 0;       // version 5: kExtFlagTime / kExtFlagSeal
+  bool has_time_records() const { return (ext & kExtFlagTime) != 0; }
+  bool sealed() const { return (ext & kExtFlagSeal) != 0; }
 };
 // Looks at the first 16 B and returns the length of the whole file header (0 if invalid)
 inline uint32_t file_header_len(const uint8_t* h) {
   if (get_u32(h) != kMagic) return 0;
   if (h[4] == 1 || h[4] == 2) return kFileHeader;
   if (h[4] == 3) return kFileHeaderV3;
-  if (h[4] == 4) return kFileHeaderV4;
+  if (h[4] == 4 || h[4] == 5) return kFileHeaderV4;
   return 0;
 }
 // Checks and reads the whole file header (file_header_len bytes)
@@ -240,7 +256,7 @@ inline bool parse_file_header(const uint8_t* h, FileInfo& fi) {
   if (get_u32(h + 8) != kBlock) return false;
   if (fi.version == 2 && get_u32(h + 12) != crc32c(0, h, 12)) return false;
   if (fi.version == 3 && get_u32(h + 44) != crc32c(0, h, 44)) return false;
-  if (fi.version == 4 && get_u32(h + 252) != crc32c(0, h, 252)) return false;
+  if (fi.version >= 4 && get_u32(h + 252) != crc32c(0, h, 252)) return false;
   if (fi.version >= 3) {
     fi.has_config = true;
     fi.adaptive = h[6] & 1; fi.separate = (h[6] >> 1) & 1; fi.sigma0_given = (h[6] >> 2) & 1;
@@ -249,7 +265,11 @@ inline bool parse_file_header(const uint8_t* h, FileInfo& fi) {
     std::memcpy(&fi.k, h + 16, 8); std::memcpy(&fi.sigma0, h + 24, 8); std::memcpy(&fi.step_rule, h + 32, 8);
     fi.det_ver = h[40] >= 2 ? h[40] : 1;   // byte 40 was 0 before v0.2
   }
-  if (fi.version == 4) {
+  if (fi.version == 5) {
+    fi.ext = h[41];
+    if (fi.ext & ~(kExtFlagTime | kExtFlagSeal)) return false;
+  }
+  if (fi.version >= 4) {
     SeriesMeta& m = fi.meta;
     fi.has_meta = true;
     std::memcpy(&m.period_s, h + 48, 8); std::memcpy(&m.start_unix_ns, h + 56, 8);
@@ -318,6 +338,114 @@ inline bool parse_block_header(const uint8_t* h, int ver, BlockHdr& b) {
     std::memcpy(&b.step_delta, h + 52, 4);
   }
   return !(b.n == 0 || b.n > kBlock || b.nb > b.n || b.flags > 3);
+}
+
+// ------------------------------------------------------------------ version 5 extension records
+// Time record payload (before compression):
+//   varint(n_out), n_out x varint(gap) (in-block positions of the order outliers; gap = pos - previous pos - 1, previous = -1),
+//   then n x zigzag-varint of the second difference of the times (int64 ns, wrapping mod 2^64; d_0 = 0, so the first
+//   value is t_0 itself and the second is t_1 - t_0).
+// Order witness: the outliers are a set R such that the times of all other points never decrease (checked with
+// n - |R| - 1 comparisons). The encoder picks a smallest such R (longest non-decreasing subsequence).
+constexpr size_t kMaxTimePlain = 5 + kBlock * 2 + kBlock * 10;
+struct ExtHdr {
+  uint8_t type = 0, flags = 0;
+  uint32_t seq = 0, n = 0, n_out = 0, len = 0, crc = 0;
+};
+inline void put_ext_header(uint8_t* h, const ExtHdr& e) {
+  std::memset(h, 0, kExtHeader);
+  put_u32(h, kExtMagic);
+  h[4] = e.type; h[5] = e.flags;
+  put_u32(h + 8, e.seq); put_u32(h + 12, e.n); put_u32(h + 16, e.n_out); put_u32(h + 20, e.len); put_u32(h + 24, e.crc);
+  put_u32(h + 28, crc32c(0, h, 28));
+}
+inline bool parse_ext_header(const uint8_t* h, ExtHdr& e) {
+  if (get_u32(h) != kExtMagic || get_u32(h + 28) != crc32c(0, h, 28)) return false;
+  e.type = h[4]; e.flags = h[5];
+  e.seq = get_u32(h + 8); e.n = get_u32(h + 12); e.n_out = get_u32(h + 16); e.len = get_u32(h + 20); e.crc = get_u32(h + 24);
+  if (e.flags > 1) return false;
+  if (e.type == kExtTime) return e.n >= 1 && e.n <= kBlock && e.n_out <= e.n;
+  if (e.type == kExtSeal) return e.len == kSealLen && e.flags == 0;
+  return false;
+}
+inline size_t put_varint(uint8_t* p, uint64_t v) {
+  size_t k = 0;
+  do { uint8_t b = v & 0x7F; v >>= 7; p[k++] = b | (v ? 0x80 : 0); } while (v);
+  return k;
+}
+inline bool get_varint(const uint8_t* p, size_t n, size_t& q, uint64_t& v) {
+  v = 0;
+  for (int sh = 0; sh < 64; sh += 7) {
+    if (q >= n) return false;
+    uint8_t c = p[q++];
+    v |= static_cast<uint64_t>(c & 0x7F) << sh;
+    if (!(c & 0x80)) return true;
+  }
+  return false;
+}
+inline uint64_t zigzag64(uint64_t d) { return (d << 1) ^ (0 - (d >> 63)); }
+inline uint64_t unzigzag64(uint64_t z) { return (z >> 1) ^ (0 - (z & 1)); }
+// Builds a time record's plaintext. outpos: in-block positions (ascending). Returns the length.
+inline size_t build_time_plain(const int64_t* t, uint32_t n, const uint32_t* outpos, uint32_t n_out, uint8_t* dst) {
+  size_t q = put_varint(dst, n_out);
+  int64_t prev = -1;
+  for (uint32_t i = 0; i < n_out; ++i) { q += put_varint(dst + q, static_cast<uint64_t>(outpos[i] - prev - 1)); prev = outpos[i]; }
+  uint64_t pt = 0, pd = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint64_t ti = static_cast<uint64_t>(t[i]);
+    const uint64_t d = i ? ti - pt : ti;
+    q += put_varint(dst + q, zigzag64(i ? d - pd : d));
+    pt = ti; pd = i ? d : 0;
+  }
+  return q;
+}
+// Parses a time record's plaintext. false if it does not match n / n_out exactly.
+inline bool parse_time_plain(const uint8_t* p, size_t len, uint32_t n, uint32_t n_out, int64_t* t, uint32_t* outpos) {
+  size_t q = 0; uint64_t v;
+  if (!get_varint(p, len, q, v) || v != n_out) return false;
+  int64_t pos = -1;
+  for (uint32_t i = 0; i < n_out; ++i) {
+    if (!get_varint(p, len, q, v) || v >= n) return false;
+    pos += static_cast<int64_t>(v) + 1;
+    if (pos >= static_cast<int64_t>(n)) return false;
+    outpos[i] = static_cast<uint32_t>(pos);
+  }
+  uint64_t pt = 0, pd = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!get_varint(p, len, q, v)) return false;
+    const uint64_t dd = unzigzag64(v);
+    const uint64_t d = i ? pd + dd : dd;
+    const uint64_t ti = i ? pt + d : d;
+    t[i] = static_cast<int64_t>(ti);
+    pt = ti; pd = i ? d : 0;
+  }
+  return q == len;
+}
+// Seal payload (kSealLen bytes):
+//   0 seal version (1), 1 flags (bit0 time records, bit1 order witness), 2-7 reserved,
+//   8 total points, 16 k (order outliers), 24 k_early (outliers above the running maximum of the kept points),
+//   32 largest lateness of the other outliers (ns), 40 backward steps (t_i < t_(i-1)), 48 largest backward step (ns),
+//   56 smallest time, 64 largest time, 72 SHA-256 of every file byte before the seal record (32 B)
+struct Seal {
+  uint8_t flags = 0;
+  uint64_t total = 0, k = 0, k_early = 0, backward = 0;
+  int64_t max_late_ns = 0, max_back_ns = 0, t_min = 0, t_max = 0;
+  uint8_t sha[32] = {};
+};
+inline void put_seal(uint8_t* p, const Seal& s) {
+  std::memset(p, 0, kSealLen);
+  p[0] = 1; p[1] = s.flags;
+  std::memcpy(p + 8, &s.total, 8); std::memcpy(p + 16, &s.k, 8); std::memcpy(p + 24, &s.k_early, 8);
+  std::memcpy(p + 32, &s.max_late_ns, 8); std::memcpy(p + 40, &s.backward, 8); std::memcpy(p + 48, &s.max_back_ns, 8);
+  std::memcpy(p + 56, &s.t_min, 8); std::memcpy(p + 64, &s.t_max, 8); std::memcpy(p + 72, s.sha, 32);
+}
+inline bool parse_seal(const uint8_t* p, Seal& s) {
+  if (p[0] != 1 || p[1] > 3) return false;
+  s.flags = p[1];
+  std::memcpy(&s.total, p + 8, 8); std::memcpy(&s.k, p + 16, 8); std::memcpy(&s.k_early, p + 24, 8);
+  std::memcpy(&s.max_late_ns, p + 32, 8); std::memcpy(&s.backward, p + 40, 8); std::memcpy(&s.max_back_ns, p + 48, 8);
+  std::memcpy(&s.t_min, p + 56, 8); std::memcpy(&s.t_max, p + 64, 8); std::memcpy(s.sha, p + 72, 32);
+  return true;
 }
 
 // ------------------------------------------------------------------ detector
@@ -607,6 +735,13 @@ struct EncConfig {
   bool checksum = true;  // false: version 1 (no checksums; for comparison and compatibility)
   int version = 4;       // version when checksum=true: 4 (default; 3 + series info), 3 (statistics and settings), 2
   SeriesMeta meta{};     // series info written into the version 4 header
+  // Version 5 (any of these set switches the file to version 5; the caller keeps the arrays alive until finish()):
+  const int64_t* times = nullptr;      // real time (Unix ns) of every point, in input order; writes a time record per block
+  uint64_t ntimes = 0;                 // must equal the number of points pushed
+  const uint64_t* outliers = nullptr;  // order witness: ascending global indices (see build_time_plain); may be empty
+  uint64_t noutliers = 0;
+  bool seal = false;                   // write a seal record (SHA-256 of the file so far + the order statistics in seal_stats)
+  Seal seal_stats{};                   // order statistics for the seal (sha and total are filled in by the encoder)
 };
 
 // File header (16 B): "SPLG", version, type, reserved x2, points per block, [v2] crc32c(first 12 B)
@@ -654,6 +789,11 @@ class Encoder {
     reset_block();
     total_ = 0; total_in_ = 0; nb_total_ = 0; bytes_ = 0; nblocks_ = 0; chain_ = 0;
     ver_ = !c.checksum ? 1 : (c.version == 2 ? 2 : c.version == 3 ? 3 : 4);
+    ext_ = 0; wcur_ = 0; sha_.reset(); fsha_.reset(); hash_file_ = c.checksum && c.seal; fsha_ready_ = false;
+    if (c.checksum && (c.times || c.seal)) {
+      ver_ = 5;
+      ext_ = static_cast<uint8_t>((c.times ? kExtFlagTime : 0) | (c.seal ? kExtFlagSeal : 0));
+    }
     hdr_written_ = false;
     // The version 3 file header records the sigma0 actually used, so it is delayed until just before the first block
     // (the sigma0 estimate finishes after 64 points and the first block comes out at 4,096, so there is no real delay).
@@ -672,6 +812,19 @@ class Encoder {
     if (cfg_.separate) sep_.finish(sink_);
     if (cnt_ > 0) flush();
     if (!hdr_written_ && !err_) write_file_header();
+    if (cfg_.times && total_ != cfg_.ntimes) err_ = true;   // every point needs a time
+    if ((ext_ & kExtFlagSeal) && !err_) {
+      Seal s = cfg_.seal_stats;
+      s.total = total_;
+      sha_.final(s.sha);
+      ext_ &= static_cast<uint8_t>(~kExtFlagSeal);   // stop hashing
+      uint8_t pl[kSealLen];
+      put_seal(pl, s);
+      ExtHdr e; e.type = kExtSeal; e.seq = nblocks_; e.len = kSealLen; e.crc = crc32c(0, pl, kSealLen);
+      uint8_t eh[kExtHeader];
+      put_ext_header(eh, e);
+      out(eh, kExtHeader) && out(pl, kSealLen);
+    }
     if (ver_ >= 2 && !err_) {
       uint8_t t[kTrailer];
       put_u32(t, kTrailerMagic);
@@ -682,12 +835,16 @@ class Encoder {
       put_u32(t + 20, crc32c(0, t, 20));
       out(t, sizeof t);
     }
+    if (hash_file_ && !err_) { fsha_.final(fsha_out_); fsha_ready_ = true; }
     return !err_;
   }
   uint64_t anomalies() const { return nb_total_; }
   uint64_t significant_steps() const { return sep_.significant_steps(); }
   uint64_t bytes_written() const { return bytes_; }
   double sigma0() const { return sep_.sigma0(); }
+  // sealed files: SHA-256 of the whole file as written (after finish())
+  bool file_sha_ready() const { return fsha_ready_; }
+  std::string file_sha_hex() const { return Sha256::hex(fsha_out_); }
 
  private:
   struct BlockSink {
@@ -700,6 +857,8 @@ class Encoder {
 
   bool out(const void* p, size_t n) {
     if (!w_.write || !w_.write(w_.user, p, n)) { err_ = true; return false; }
+    if (ext_ & kExtFlagSeal) sha_.update(p, n);
+    if (hash_file_) fsha_.update(p, n);
     bytes_ += n;
     return true;
   }
@@ -722,6 +881,7 @@ class Encoder {
       put_u32(h + 44, crc32c(0, h, 44));
       return out(h, kFileHeaderV3);
     }
+    if (ver_ == 5) h[41] = static_cast<uint8_t>(ext_ | (cfg_.seal ? kExtFlagSeal : 0));
     put_series_meta(h, cfg_.meta);
     put_u32(h + 252, crc32c(0, h, 252));
     return out(h, kFileHeaderV4);
@@ -757,6 +917,24 @@ class Encoder {
     ++nb_total_;
     if (++cnt_ == kBlock) flush();
   }
+  // version 5: time record for the block about to be written (points [total_, total_ + cnt_))
+  bool write_time_record() {
+    if (total_ + cnt_ > cfg_.ntimes) { err_ = true; return false; }
+    uint32_t nout = 0;
+    while (wcur_ < cfg_.noutliers && cfg_.outliers[wcur_] < total_ + cnt_) {
+      if (cfg_.outliers[wcur_] < total_ || (nout && cfg_.outliers[wcur_] <= total_ + outpos_[nout - 1])) { err_ = true; return false; }
+      outpos_[nout++] = static_cast<uint32_t>(cfg_.outliers[wcur_++] - total_);
+    }
+    const size_t plen = build_time_plain(cfg_.times + total_, cnt_, outpos_, nout, tplain_);
+    bool st;
+    const size_t lt = pack(tplain_, plen, tout_, sizeof tout_, st);
+    if (err_) return false;
+    ExtHdr e; e.type = kExtTime; e.flags = st ? 1 : 0; e.seq = nblocks_; e.n = cnt_; e.n_out = nout;
+    e.len = static_cast<uint32_t>(lt); e.crc = crc32c(0, tout_, lt);
+    uint8_t eh[kExtHeader];
+    put_ext_header(eh, e);
+    return out(eh, kExtHeader) && out(tout_, lt);
+  }
   // store as plaintext if compression does not make it smaller
   size_t pack(const uint8_t* src, size_t n, uint8_t* dst, size_t cap, bool& stored) {
     stored = true;
@@ -777,6 +955,7 @@ class Encoder {
     shuffle4(bval_, nb_, plain_ + ngap_);
     size_t lb = pack(plain_, ngap_ + static_cast<size_t>(nb_) * 4, outB_, kCapB, sb);
     if (err_) return;
+    if (cfg_.times && !write_time_record()) return;
     uint8_t h[kBlockHeaderV3] = {};
     put_u32(h, cnt_); put_u32(h + 4, nb_);
     put_u32(h + 8, static_cast<uint32_t>(la)); put_u32(h + 12, static_cast<uint32_t>(lb));
@@ -829,6 +1008,15 @@ class Encoder {
   uint8_t plain_[kMaxB]{};
   uint8_t outA_[kCapA]{};
   uint8_t outB_[kCapB]{};
+  // version 5
+  uint8_t ext_ = 0;
+  uint64_t wcur_ = 0;
+  Sha256 sha_{}, fsha_{};
+  bool hash_file_ = false, fsha_ready_ = false;
+  uint8_t fsha_out_[32]{};
+  uint32_t outpos_[kBlock]{};
+  uint8_t tplain_[kMaxTimePlain]{};
+  uint8_t tout_[ZSTD_COMPRESSBOUND(kMaxTimePlain)]{};
 };
 constexpr size_t Encoder::object_size() { return sizeof(Encoder); }
 
@@ -919,7 +1107,22 @@ class Decoder {
       if (!header_v1(off, w.b)) return fail();
       return true;
     }
-    // versions 2 / 3
+    // versions 2-5
+    if (ver_ >= 5) {                                                     // skip extension records (checking their CRCs)
+      size_t r = rem;
+      while (r >= 4 && get_u32(data_ + off) == kExtMagic) {
+        if (r < kExtHeader) { status_ = Status::Truncated; return false; }
+        ExtHdr e;
+        if (!parse_ext_header(data_ + off, e)) return fail();
+        if (e.len > r - kExtHeader) { status_ = Status::Truncated; return false; }
+        if (crc32c(0, data_ + off + kExtHeader, e.len) != e.crc) return fail();
+        off += kExtHeader + e.len; r -= kExtHeader + e.len;
+      }
+      return next_block(off, w, r);
+    }
+    return next_block(off, w, rem);
+  }
+  bool next_block(size_t off, Walk& w, size_t rem) {
     if (rem == 0) { status_ = Status::Truncated; return false; }          // no trailer
     if (rem >= 4 && get_u32(data_ + off) == kTrailerMagic) {
       if (rem < kTrailer) { status_ = Status::Truncated; return false; }
@@ -1067,7 +1270,7 @@ struct BlockIndex {
 // Corruption reason (stream decoder). Used as-is for corrupt_blocks[].reason in the CLI.
 enum class Fail : uint8_t {
   None, HeaderCrc, HeaderInvalid, Sequence, ShortBlockNotLast, CrcA, CrcB, DecodeA, DecodeB,
-  TrailerCrc, TrailerMismatch, ExtraBytes, BlockHeaderShort, FileHeader
+  TrailerCrc, TrailerMismatch, ExtraBytes, BlockHeaderShort, FileHeader, ExtHeader, ExtCrc, ExtDecode
 };
 inline const char* fail_name(Fail f) {
   switch (f) {
@@ -1085,6 +1288,9 @@ inline const char* fail_name(Fail f) {
     case Fail::ExtraBytes: return "extra_bytes_after_trailer";
     case Fail::BlockHeaderShort: return "block_header_short";
     case Fail::FileHeader: return "file_header_invalid";
+    case Fail::ExtHeader: return "ext_header_invalid";
+    case Fail::ExtCrc: return "ext_crc_mismatch";
+    case Fail::ExtDecode: return "ext_decode_failed";
   }
   return "unknown";
 }
@@ -1092,6 +1298,18 @@ inline const char* fail_name(Fail f) {
 inline bool fail_is_payload(Fail f) { return f == Fail::CrcA || f == Fail::CrcB || f == Fail::DecodeA || f == Fail::DecodeB; }
 // Called when skipping a corrupt block and continuing (block: block number, base: first index, n: point count)
 using CorruptHandler = void (*)(void* user, uint64_t block, uint64_t base, uint32_t n, Fail reason);
+// Version 5 extension record as delivered to an ExtHandler (pointers are valid only during the call).
+//   type kExtTime: seq = block number, n points, times[n] (Unix ns), outpos[n_out] (in-block positions of the order outliers)
+//   type kExtSeal: seal parsed; offset = file offset of the seal record (the seal's SHA-256 covers bytes [0, offset))
+struct ExtRec {
+  uint8_t type = 0;
+  uint32_t seq = 0, n = 0, n_out = 0;
+  uint64_t offset = 0;
+  const int64_t* times = nullptr;
+  const uint32_t* outpos = nullptr;
+  Seal seal{};
+};
+using ExtHandler = void (*)(void* user, const ExtRec& rec);
 
 class StreamDecoder {
  public:
@@ -1134,6 +1352,9 @@ class StreamDecoder {
   void set_corrupt_handler(CorruptHandler h, void* user) { on_corrupt_ = h; on_corrupt_user_ = user; }
   // scan / scan_blocks also read A and check only crcA (no decompression; v2/v3; off by default = skip A)
   void set_verify_a(bool on) { verify_a_ = on; }
+  // Version 5: called for every extension record met while reading (time records come just before their block).
+  // Records are always read and their CRCs checked, with or without a handler.
+  void set_ext_handler(ExtHandler h, void* user) { on_ext_ = h; on_ext_user_ = user; }
   Status end_status() const { return end_status_; }
   uint64_t skipped_blocks() const { return skipped_; }
   // whether a valid trailer was read, and its total point count
@@ -1265,6 +1486,8 @@ class StreamDecoder {
 
   // Reads a header. 1: block (in b_), 0: end (status_ = Ok/Truncated/Corrupt), -1: corrupt or IO
   int read_header() {
+    if (ver_ >= 5) return read_header_v5();
+    blk_pos_ = pos_;
     uint8_t h[kBlockHeaderV3];
     const size_t hl = block_header_len(ver_);
     size_t g = rd(h, hl);
@@ -1289,6 +1512,75 @@ class StreamDecoder {
     if (!parse_block_header(h, ver_, b_) || b_.la > Encoder::kCapA || b_.lb > Encoder::kCapB) { fail(Fail::HeaderInvalid); return -1; }
     last_crch_ = b_.crcH;
     return 1;
+  }
+  // Version 5: extension records may come before a block header or the trailer. Reads the magic first so that
+  // nothing past a record is consumed.
+  int read_header_v5() {
+    uint8_t h[kBlockHeaderV3];
+    const size_t hl = block_header_len(ver_);
+    for (;;) {
+      const uint64_t at = pos_;
+      size_t g = rd(h, 4);
+      if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
+      if (g < 4) { status_ = Status::Truncated; return 0; }
+      const uint32_t m = get_u32(h);
+      if (m == kTrailerMagic) {
+        trailer_seen_ = true;
+        g = rd(h + 4, kTrailer - 4);
+        if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
+        if (g < kTrailer - 4) { status_ = Status::Truncated; return 0; }
+        uint8_t extra;
+        const size_t x = rd(&extra, 1);
+        if (x == SIZE_MAX) { status_ = Status::IoError; return -1; }
+        if (x == 1) { fail(Fail::ExtraBytes); return -1; }
+        std::memcpy(trailer_, h, kTrailer);
+        if (get_u32(h + 20) != crc32c(0, h, 20)) { fail(Fail::TrailerCrc); return -1; }
+        status_ = Status::Ok;
+        return 0;
+      }
+      if (m == kExtMagic) {
+        g = rd(h + 4, kExtHeader - 4);
+        if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
+        if (g < kExtHeader - 4) { status_ = Status::Truncated; return 0; }
+        ExtHdr e;
+        if (!parse_ext_header(h, e) || e.len > sizeof ext_comp_) { fail(Fail::ExtHeader); return -1; }
+        g = rd(ext_comp_, e.len);
+        if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
+        if (g < e.len) { status_ = Status::Truncated; return 0; }
+        if (crc32c(0, ext_comp_, e.len) != e.crc) { fail(Fail::ExtCrc); return -1; }
+        if (on_ext_ && !deliver_ext(e, at)) { fail(Fail::ExtDecode); return -1; }
+        continue;
+      }
+      blk_pos_ = at;
+      g = rd(h + 4, hl - 4);
+      if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
+      if (g < hl - 4) { status_ = Status::Truncated; return 0; }
+      if (get_u32(h + hl - 4) != crc32c(0, h, hl - 4)) { fail(Fail::HeaderCrc); return -1; }
+      if (!parse_block_header(h, ver_, b_) || b_.la > Encoder::kCapA || b_.lb > Encoder::kCapB) { fail(Fail::HeaderInvalid); return -1; }
+      last_crch_ = b_.crcH;
+      return 1;
+    }
+  }
+  bool deliver_ext(const ExtHdr& e, uint64_t at) {
+    ExtRec r;
+    r.type = e.type; r.seq = e.seq; r.n = e.n; r.n_out = e.n_out; r.offset = at;
+    if (e.type == kExtSeal) {
+      if (!parse_seal(ext_comp_, r.seal)) return false;
+    } else {
+      size_t got;
+      if (e.flags & 1) {
+        if (e.len > sizeof ext_plain_) return false;
+        std::memcpy(ext_plain_, ext_comp_, e.len);
+        got = e.len;
+      } else {
+        got = ZSTD_decompressDCtx(dctx_, ext_plain_, sizeof ext_plain_, ext_comp_, e.len);
+        if (ZSTD_isError(got)) return false;
+      }
+      if (!parse_time_plain(ext_plain_, got, e.n, e.n_out, ext_t_, ext_pos_)) return false;
+      r.times = ext_t_; r.outpos = ext_pos_;
+    }
+    on_ext_(on_ext_user_, r);
+    return true;
   }
   // Reads the payload into comp_. 1: ok, 0: cut (status_=Truncated), -1: IO
   int read_payload(uint32_t len) {
@@ -1374,7 +1666,8 @@ class StreamDecoder {
     auto tolerate = [&](uint64_t here, uint64_t nb, uint64_t tot) -> bool {
       if (!on_corrupt_ || ver_ < 2 || !r_.seek || !fail_is_payload(fail_)) return false;
       on_corrupt_(on_corrupt_user_, nb, tot, b_.n, fail_);
-      if (!seek_to(here + block_header_len(ver_) + b_.la + b_.lb)) return false;
+      (void)here;
+      if (!seek_to(blk_pos_ + block_header_len(ver_) + b_.la + b_.lb)) return false;
       status_ = Status::Ok;
       had_corrupt = true;
       ++skipped_;
@@ -1471,6 +1764,13 @@ class StreamDecoder {
   void* on_corrupt_user_ = nullptr;
   uint32_t last_crch_ = 0;
   uint8_t trailer_[kTrailer]{};
+  uint64_t blk_pos_ = 0;
+  ExtHandler on_ext_ = nullptr;
+  void* on_ext_user_ = nullptr;
+  uint8_t ext_comp_[ZSTD_COMPRESSBOUND(kMaxTimePlain)]{};
+  uint8_t ext_plain_[kMaxTimePlain]{};
+  int64_t ext_t_[kBlock]{};
+  uint32_t ext_pos_[kBlock]{};
   uint32_t resid_[kBlock]{};
   uint32_t bpos_[kBlock]{};
   uint32_t bval_[kBlock]{};

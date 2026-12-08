@@ -103,6 +103,10 @@ if(SPLOG_TESTS)
     add_test(NAME field COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_field.py"
              $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/fieldtest")
     set_tests_properties(field PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
+    # format v5: time stream, order witness, seal, splog verify (standard library only)
+    add_test(NAME seal COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_seal.py"
+             $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/sealtest")
+    set_tests_properties(seal PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
     execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy" RESULT_VARIABLE SPLOG_NUMPY_RC OUTPUT_QUIET ERROR_QUIET)
     if(NOT SPLOG_NUMPY_RC EQUAL 0)
       message(STATUS "splog: numpy not found; the Python tests other than 'field' are skipped (pip install numpy)")

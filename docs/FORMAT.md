@@ -1,7 +1,9 @@
-# splog file format (version 4)
+# splog file format (version 4, and version 5)
 
 All integers are little-endian. CRCs are CRC32C (Castagnoli). Versions 1–3 remain
-readable; version 4 differs from version 3 only in the file header.
+readable; version 4 differs from version 3 only in the file header. Version 5 is
+version 4 plus extension records (every point's time, an order witness and a seal);
+the encoder writes it only with `--keep-time` or `--seal`. See the end of this page.
 
 ```
 file    = file_header  block*  trailer
@@ -104,3 +106,80 @@ For int32 both rules make exactly the same decisions.
 block header's CRC (u32), CRC32C of the first 20 bytes. A file without a valid
 trailer is reported as truncated. Every complete block before that point can still
 be read.
+
+## Version 5: time records, order witness and seal
+
+Written by `splog encode --keep-time` (time records) or `--seal` (seal, plus time
+records when there is a time column). The file header is the version 4 header with
+version = 5 and byte 41 = flags: bit0 time records present, bit1 sealed. Blocks are
+unchanged. Extension records go between blocks:
+
+```
+file    = file_header  (time_record block)*  [seal_record]  trailer
+```
+
+Readers older than version 5 refuse the file (unknown version). A version 5 reader
+checks every record's CRCs, also when it does not need its contents.
+
+### Extension record header (32 bytes)
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | magic `"SPLX"` (0x584C5053) |
+| 4 | 1 | type: 1 = time record, 2 = seal |
+| 5 | 1 | flags: bit0 payload stored uncompressed |
+| 6 | 2 | reserved (0) |
+| 8 | 4 | block number (time record) or block count (seal) |
+| 12 | 4 | n, points in the block (time record; 0 for the seal) |
+| 16 | 4 | n_out, order outliers in the block (time record; 0 for the seal) |
+| 20 | 4 | payload length |
+| 24 | 4 | CRC32C of the payload |
+| 28 | 4 | CRC32C of bytes 0–27 |
+
+### Time record (type 1)
+
+Comes right before the block it describes. The payload (zstd-compressed unless
+flag bit0) is:
+
+- varint n_out, then n_out varint gaps: the in-block positions of the order
+  outliers (gap = position − previous position − 1, previous = −1);
+- n zigzag varints: the second difference of the times (Unix ns, int64, arithmetic
+  modulo 2^64; the first value is t₀ itself, the second t₁ − t₀).
+
+A regular log (every interval equal) gives a payload of a few dozen bytes per block.
+
+**Order witness.** The outliers of all blocks form a set R such that the times of
+all other points never decrease. Checking it takes one pass (n − |R| − 1
+comparisons). The encoder picks a smallest such R (a longest non-decreasing
+subsequence). An outlier is *late* if its time is below the largest time of the kept
+points before it (lateness = that difference), otherwise it *jumped ahead* (for
+example a clock glitch into the future). A verifier can only confirm "at most |R|
+points are out of order", not that |R| is the smallest possible.
+
+### Seal (type 2, 104-byte payload)
+
+Comes just before the trailer.
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 1 | seal version = 1 |
+| 1 | 1 | flags: bit0 time records, bit1 order witness |
+| 2 | 6 | reserved |
+| 8 | 8 | total points |
+| 16 | 8 | number of order outliers |
+| 24 | 8 | outliers that jumped ahead |
+| 32 | 8 | largest lateness of the late outliers (ns) |
+| 40 | 8 | backward steps (t_i < t_(i−1)) |
+| 48 | 8 | largest backward step (ns) |
+| 56 | 8 | smallest time (ns) |
+| 64 | 8 | largest time (ns) |
+| 72 | 32 | SHA-256 of every file byte before the seal record |
+
+**What a seal does and does not prove.** It shows that the file is self-consistent:
+nothing before the seal changed after the seal was written, and the recorded order
+statistics match the data. Whoever writes a file can always write a new,
+self-consistent file, so a seal alone does not prove that a file was not replaced. To
+detect that, keep the file's SHA-256 (printed by `encode --seal` and by `verify`)
+somewhere the writer cannot change: a signature, a timestamp service (RFC 3161), a
+ticket or a Git commit. Then `splog verify --expect <sha256>` compares. A seal says
+nothing about whether the clock that produced the times was right.

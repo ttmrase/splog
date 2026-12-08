@@ -89,6 +89,7 @@ splog decode temperature.splg --out restored.csv
 | `splog compare <a> <b>` | JSON: differences in anomaly counts, where they changed, and whether the detector settings match |
 | `splog zoom <file>` | JSON or CSV rows `[index, value, is_anomaly]` for a range |
 | `splog decode <file>` | CSV (`index,time,value`) or raw values (`--format raw\|raw-src`) |
+| `splog verify <file>` | JSON: integrity, seal and time order (format v5), the file's SHA-256 |
 | `splog info <file>` | JSON from the file header only (instant) |
 
 Every position in the output is a 0-based index. Ranges are half-open
@@ -121,6 +122,25 @@ See [docs/MCP.md](docs/MCP.md) for Claude Desktop and the options.
 - A damaged file still yields every intact block. `summary` and `zoom` list the
   corrupt ranges explicitly (`corrupt_blocks`), and never invent values for them.
 - The core encoder and decoder do no heap allocation after `init`.
+
+## Time order and seals (format v5)
+
+`splog encode --keep-time` stores every point's time exactly, not just a start time
+and a period. `--seal` adds a seal: the SHA-256 of the file and the time-order
+statistics. In both cases the file carries an *order witness*: the fewest points
+whose times break the order (late points, and points that jumped ahead such as a
+clock glitch). `splog verify` checks it in one pass and reports how many points are
+out of order and how late they are.
+
+```sh
+splog encode log.csv log.splg --seal      # prints the file's SHA-256: keep it somewhere else
+splog verify log.splg --expect <sha256> --tolerance 1s
+```
+
+A seal shows that the file is self-consistent. To show that a file was not replaced
+later, compare its SHA-256 with a copy kept somewhere the writer cannot change
+(`--expect`). A seal cannot tell whether the clock was right. See
+[docs/FORMAT.md](docs/FORMAT.md#version-5-time-records-order-witness-and-seal).
 
 ## Limitations
 
