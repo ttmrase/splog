@@ -3,10 +3,11 @@
 ## ツールの使い方
 1. ファイル名が分からなければ splog_list_files で探す。
 2. まず splog_summary（1 本）か splog_compare（2 本）で全体像をつかむ。summary の series にファイルの情報（単位・時間軸など）も入っているので、summary を呼ぶなら splog_info は要らない。
-3. summary の直後、ほかの箇所を追う前に、global の mainline_min_index と mainline_max_index の前後（±10 点ほど）を zoom する。値が本線平均から大きく離れていれば、mainline_min_run / mainline_max_run の length が 1 でも、短い落ち込み（瞬断・ドロップアウト）や跳ね上がりの可能性がある。確かめずに外さない。
+3. summary の直後、ほかの箇所を追う前に、global の mainline_min_index と mainline_max_index の前後（±10 点ほど）を zoom する。値が本線平均から大きく離れていれば、mainline_min_run / mainline_max_run の length が 1 でも、短い落ち込み（瞬断・ドロップアウト）や跳ね上がりの可能性がある。確かめずに外さない。zoom で見て短い落ち込みや跳ね上がり（前後の点から急に外れて、すぐ戻る）だと分かったら、length が 1 でも必ず finding にする（phenomenon は dropout か other、区間はその点を含む短い区間）。sustained_level の区間とは別の finding にし、確かめただけで答えから落とさない。
    続けて global.sustained_level の lowest と highest（数十〜数千点ずつの中央値で、最も低い・高い水準が続いた区間）も、extent_start〜extent_end の両端と中ほどを zoom する。検出器はゆっくり進む変化（何百点もかけた下降・上昇）を異常として分けないので、ここが唯一の手がかりになる。ただし lowest / highest は必ずどこかに出るので、それだけでは異常ではない。zoom で見て、ほかの区間の通常の揺れ（日周の波・段差のあとの水準）と比べて明らかに外れた水準なら finding にする（phenomenon は other、区間は extent）。
 4. そのほかの気になる箇所だけ splog_zoom で生データを確かめる。1 回 20〜200 点で十分なことが多い。ツール呼び出しは合計 8 回程度までを目安に、同じ範囲を何度も読まない。
 5. 回答に書く index と値は、必ずツールの出力にそのまま現れたものだけを使う。推測で値を作らない。特に step_candidates の index は「新しい水準の最初の点」で、jump は「その点 − 直前の点」の差なので、そこから点の値を推測しない（値が要るなら zoom する）。
+6. 最終回答を書く直前に、根拠（evidence）に書くすべての index を、ファイルごとに splog_check へ 1 回で渡す。evidence の value と is_anomaly は、splog_check の出力からそのまま写す（記憶や前の出力から写さない）。
 
 ## データの約束
 - index は 0 始まり、区間はすべて半開区間 [start, end)。1 ブロック = 4,096 点で、ブロック b は [b×4096, (b+1)×4096)。

@@ -32,6 +32,7 @@ import argparse, fnmatch, json, locale, os, shutil, subprocess, sys, time
 VERSION = "0.2.0"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
 MAX_ZOOM = 2000
+MAX_CHECK = 100
 MAX_LIST = 500
 DATA_EXT = (".splg",)
 INPUT_EXT = (".csv", ".tsv", ".txt", ".dat", ".bin", ".raw", ".i16", ".u16", ".i32", ".f32", ".f64")
@@ -224,6 +225,28 @@ def tool_defs(lang, files_enum=None, allow_write=False):
             },
             "annotations": ro,
         },
+        {
+            "name": "splog_check",
+            "title": T(lang, "Re-read the values of listed points", "指定した点の値の読み直し"),
+            "description": T(lang,
+                f"Returns the exact value and is_anomaly of each listed index (up to {MAX_CHECK} indexes per call, any spread). "
+                "Use it once per file right before the final answer, with every index you cite as evidence, and copy the value from "
+                "this output (as written, including \"NaN\"). Indexes that cannot be read (corrupt, beyond the end) are listed in unreadable.",
+                f"指定した各 index の正確な値と is_anomaly を返す（1 回 {MAX_CHECK} 個まで、離れていてよい）。"
+                "最終回答の直前に、根拠に書くすべての index をファイルごとに 1 回で渡し、値はこの出力からそのまま写す（\"NaN\" もそのまま）。"
+                "読めない index（破損・末尾より先）は unreadable に出る。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": file_p,
+                    "indexes": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": MAX_CHECK,
+                                "description": T(lang, "indexes to read (0-based)", "読む index（0 始まり）")},
+                },
+                "required": ["file", "indexes"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
     ]
     if allow_write:
         tools.append({
@@ -392,6 +415,8 @@ class Server:
             if st < 0 or cnt < 1 or cnt > MAX_ZOOM:
                 raise ToolError(f"start must be >= 0 and count must be 1..{MAX_ZOOM} (got start={st}, count={cnt}). Zoom into a smaller window.")
             args = ["zoom", self.resolve(a.get("file")), "--start", str(st), "--count", str(cnt)]
+        elif name == "splog_check":
+            return self.check(a)
         elif name == "splog_encode" and self.allow_write:
             return self.encode(a)
         else:
@@ -401,6 +426,40 @@ class Server:
         if rc == 2 or not out:
             raise ToolError(self.hide_root(f"splog failed (rc={rc}): {err[:500]}"))
         return self.hide_root(out), False
+
+    def check(self, a):
+        idx = a.get("indexes")
+        if not isinstance(idx, list) or not idx or len(idx) > MAX_CHECK:
+            raise ToolError(f"indexes must be a list of 1..{MAX_CHECK} integers")
+        try:
+            want = sorted({int(i) for i in idx})
+        except (TypeError, ValueError):
+            raise ToolError("indexes must be integers")
+        if want[0] < 0:
+            raise ToolError("indexes must be >= 0")
+        path = self.resolve(a.get("file"))
+        got = {}
+        i = 0
+        while i < len(want):            # one zoom per cluster of indexes that fits in MAX_ZOOM points
+            j = i
+            while j + 1 < len(want) and want[j + 1] - want[i] < MAX_ZOOM:
+                j += 1
+            st, cnt = want[i], want[j] - want[i] + 1
+            rc, out, err, ms = self.run(["zoom", path, "--start", str(st), "--count", str(cnt), "--json"])
+            if rc == 2 or not out:
+                raise ToolError(self.hide_root(f"splog failed (rc={rc}): {err[:500]}"))
+            for r in json.loads(out).get("rows", []):
+                got[r[0]] = r
+            i = j + 1
+        pts, bad = [], []
+        for k in want:
+            r = got.get(k)
+            if r is None:
+                bad.append(k)
+            else:
+                pts.append({"index": k, "value": r[1], "is_anomaly": r[-1]})
+        res = {"file": a.get("file"), "points": pts, "unreadable": bad}
+        return json.dumps(res, ensure_ascii=False), False
 
     def encode(self, a):
         src = self.resolve(a.get("input"))
