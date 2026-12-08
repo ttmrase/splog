@@ -151,6 +151,30 @@ check(not (tw[0] <= hi.get("start", -1) < tw[1]), "highest is not in the fall")
 s = js("summary", w("gap.splg"))
 check(s["global"].get("sustained_level", {}).get("lowest", {}).get("start", -1) >= 2800, "after a gap with a lower level, lowest is after the gap")
 
+print("[8] trend segments: rises and falls with spikes ignored, a daily cycle as one oscillation")
+def trends(splg): return js("summary", w(splg))["global"].get("trends") or {}
+tr = trends("drift.splg")
+sg = tr.get("segments", [])
+check([g["direction"] for g in sg] == ["down", "up"], f"drift: one fall and one recovery ({sg})")
+if len(sg) == 2:
+    check(abs(sg[0]["start"] - 15000) <= 80 and abs(sg[0]["end"] - 15400) <= 80, f"drift: fall about 15000-15400 ({sg[0]})")
+    check(abs(sg[1]["start"] - 15700) <= 30 and sg[1]["end"] - 15710 <= 200, f"drift: recovery from about 15700 ({sg[1]})")
+    check(abs(sg[0]["level_before"] - 90) < 4 and abs(sg[0]["level_after"] - 30) < 4, f"drift: levels about 90 -> 30 ({sg[0]})")
+check(tr.get("oscillation") is None, "drift: the 4-point daily wobble is not an oscillation worth reporting (amplitude below the threshold)")
+tr = trends("d_i32.splg")
+o = tr.get("oscillation") or {}
+check(tr.get("segments") == [] and o.get("cycles") == 31 and abs(o.get("period_points", 0) - 96) <= 2, f"daily: no segments, 31 cycles of about 96 points ({o})")
+check(abs(o.get("period_s", 0) - 86400) <= 1800, f"daily: period about one day in seconds ({o})")
+tr = trends("d_f32.splg")
+check(tr.get("segments") == [] and (tr.get("oscillation") or {}).get("cycles") == 31, "daily as float32: the same")
+enc("step_short.csv", "step8.splg")
+sg = trends("step8.splg").get("segments", [])
+check(len(sg) == 1 and sg[0]["direction"] == "down" and sg[0]["abrupt"] and abs(sg[0]["start"] - 1500) <= 2, f"step: one abrupt fall at 1500 ({sg})")
+for f in ("late_spikes", "noise_gap"):
+    enc(f + ".csv", f + "8.splg", *(["--allow-missing"] if f == "noise_gap" else []))
+    tr = trends(f + "8.splg")
+    check(tr.get("segments") == [] and tr.get("oscillation") is None, f"{f}: no trend ({tr.get('segments')})")
+
 print(f"{checks} checks")
 print("result: all passed" if not fails else f"result: {fails} FAILED")
 sys.exit(1 if fails else 0)

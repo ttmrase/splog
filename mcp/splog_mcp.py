@@ -29,7 +29,7 @@ Python の標準ライブラリだけを使う。ツールが扱うファイル�
 """
 import argparse, fnmatch, json, locale, os, shutil, subprocess, sys, time
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
 MAX_ZOOM = 2000
 MAX_CHECK = 100
@@ -119,12 +119,12 @@ def tool_defs(lang, files_enum=None, allow_write=False):
             "title": T(lang, "Overview of a log", "ログの全体像"),
             "description": T(lang,
                 "Overview of one splog log (up to tens of millions of points). It reads the block headers and the anomaly stream B, plus one sequential "
-                "decode for sustained_level (about 0.2 s for 10M points, about 3,700 tokens of output). "
+                "decode for sustained_level (about 0.2 s for 10M points, about 4,500 tokens of output). "
                 "Returns (JSON): status / valid_samples / expected_samples / corrupt_blocks (health), detector (detector settings), "
                 "series (source type, unit, name, time_axis; values are real values in that unit), "
                 "global (mainline min/max/mean; mainline_min_index / mainline_max_index are the exact index where that value first appears "
                 "in the mainline; mainline_min_run / mainline_max_run are the run [start, end) and length containing that point where the same "
-                "value continues — a large length is the dropout or stuck run itself; sustained_level.lowest / highest = the window with the lowest / highest mainline median and its extent [extent_start, extent_end), the only clue to slow drifts that the detector does not flag, but always present, so check with zoom), "
+                "value continues — a large length is the dropout or stuck run itself; sustained_level.lowest / highest = the window with the lowest / highest mainline median and its extent [extent_start, extent_end), the only clue to slow drifts that the detector does not flag, but always present, so check with zoom; trends.segments = where the mainline rose or fell consistently with spikes ignored: direction, abrupt, [start, end), level_before / level_after just outside it, spikes = anomaly clusters inside it, the largest 12 by change (omitted = how many smaller ones were left out); trends.oscillation = a repeating up-and-down reported once (period_points, cycles, amplitude) instead of as segments), "
                 "missing (NaN points: count, missing_runs [start, end) with before / after = mainline median just before / after the run "
                 "and change = after - before; missing points are not anomalies), "
                 "detected_anomalies: count and rate (overall anomaly rate), anomaly_rate_by_decile (anomaly rate of each tenth of the file = "
@@ -141,10 +141,10 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "range_* / mean_* blocks carry min_index / max_index (first mainline point in that block with the min / max value). "
                 "With a time axis, positions also carry *_time (ISO 8601) and lengths duration_s. "
                 "Call this first.",
-                "1 本の splog ログ（最大数千万点）の全体像を返す。ブロックヘッダと異常ストリーム B を読み、sustained_level のために 1 回だけ順に展開する（1,000 万点で約 0.2 秒、出力は約 3,700 トークン）。"
+                "1 本の splog ログ（最大数千万点）の全体像を返す。ブロックヘッダと異常ストリーム B を読み、sustained_level のために 1 回だけ順に展開する（1,000 万点で約 0.2 秒、出力は約 4,500 トークン）。"
                 "返り値（JSON）: status / valid_samples / expected_samples / corrupt_blocks（健全性）、detector（検出器の設定）、"
                 "series（元の型・単位・名前・時間軸 time_axis。値はその単位での実際の値）、"
-                "global（本線の min/max/mean。mainline_min_index / mainline_max_index はその値が本線で最初に現れる点の正確な index。mainline_min_run / mainline_max_run はその点を含み同じ値がそのまま続く区間 [start, end) と length で、length が大きければドロップアウトや張り付きの区間そのもの。sustained_level の lowest / highest は本線の中央値が最も低い・高い窓とその広がり [extent_start, extent_end) で、検出器が拾わないゆっくりした変化の唯一の手がかり。ただし必ず出るので zoom で確かめる）、"
+                "global（本線の min/max/mean。mainline_min_index / mainline_max_index はその値が本線で最初に現れる点の正確な index。mainline_min_run / mainline_max_run はその点を含み同じ値がそのまま続く区間 [start, end) と length で、length が大きければドロップアウトや張り付きの区間そのもの。sustained_level の lowest / highest は本線の中央値が最も低い・高い窓とその広がり [extent_start, extent_end) で、検出器が拾わないゆっくりした変化の唯一の手がかり。ただし必ず出るので zoom で確かめる。trends.segments は外れを無視して本線が一貫して上昇・下降した区間で、direction、abrupt（1 窓以内の急な変化）、[start, end)、区間のすぐ外の水準 level_before / level_after、区間内の異常の塊の数 spikes。変化の大きい 12 件まで（omitted は省いた小さな動きの数）。trends.oscillation は繰り返す上下を 1 つにまとめたもの（period_points、cycles、amplitude）で、区間には出ない）、"
                 "missing（欠損 = NaN の点。count と missing_runs [start, end)。before / after は区間の直前 / 直後の本線の中央値、change = after − before。欠損は異常に数えない）、"
                 "detected_anomalies: count と rate（全体の異常率）、anomaly_rate_by_decile（全体を 10 等分した各区間の異常率 = 区間の異常件数 ÷ 区間の点数。区間ごとの増減はこれで見る）、"
                 "anomaly_rate_by_decile_excluding_stuck（同じ異常率から張り付き候補の値の点を除いたもの。スパイクなど張り付き以外の異常の増減はこれで見る）、"

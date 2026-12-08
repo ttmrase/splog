@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(splog VERSION 0.2.0 LANGUAGES C CXX)
+project(splog VERSION 0.3.0 LANGUAGES C CXX)
 
 # splog: lossless time-series log with an anomaly index.
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
