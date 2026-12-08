@@ -35,6 +35,7 @@
 #include "splog.hpp"
 #include "splog_io.hpp"
 #include "splog_platform.hpp"
+#include "splog_trend.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -228,6 +229,10 @@ struct Analysis {
   struct LevelExt { bool ok = false; uint64_t s = 0, e = 0, xs = 0, xe = 0; double med = NAN; };
   LevelExt lvl_lo, lvl_hi;
   uint64_t lvl_win = 0; double lvl_typ = NAN;
+  // trend segments (splog_trend.hpp) and, per segment, the levels just outside it, anomaly clusters and missing points inside
+  splog_trend::Result trend;
+  struct TrendInfo { double before = NAN, after = NAN; uint64_t spikes = 0, missing = 0; };
+  std::vector<TrendInfo> trend_info;
   // notable_blocks (selected) and the positions of their mainline min/max
   std::vector<std::vector<const char*>> why;
   std::vector<size_t> notable;
@@ -570,30 +575,56 @@ static double level_near(const Analysis& a, StreamDecoder& sd, const BlockIndex&
 // Window medians: W = seen / 256 clamped to [16, 4096] points, over all finite values (the median ignores the few
 // anomalies). One sequential decode of the readable blocks. Windows with fewer than W / 2 finite points (gaps, damage)
 // are skipped. Needs at least 8 usable windows.
-static void sustained_levels(Analysis& a, StreamDecoder& sd, const BlockIndex&) {
+static void trend_segments(Analysis& a, StreamDecoder& sd, const BlockIndex& idx, std::vector<splog_trend::Win>&& wins,
+                           uint64_t W, double sig_pt, double r_pt);
+static void sustained_levels(Analysis& a, StreamDecoder& sd, const BlockIndex& idx) {
   const uint64_t W = std::min<uint64_t>(4096, std::max<uint64_t>(16, a.seen / 256));
   if (a.seen < 8 * W) return;
   struct Win { uint64_t s, e; double med; };
   std::vector<Win> wins;
   std::vector<double> v; v.reserve(W);
+  // for the trend segments: medians of the mainline only (B excluded), the point noise per window, and a subsample of the
+  // mainline points for their spread (every stride-th point so that at most 1M are kept)
+  std::vector<splog_trend::Win> twins;
+  std::vector<double> tv; tv.reserve(W);
+  std::vector<double> wsig, sub;
+  const uint64_t nmain = a.valid >= a.nB + a.nmiss ? a.valid - a.nB - a.nmiss : 0;
+  const uint64_t stride = std::max<uint64_t>(1, (nmain + 999999) / 1000000);
+  uint64_t jmain = 0;
+  size_t bp = 0;
   uint64_t cur = UINT64_MAX;
   auto flush = [&]() {
     if (cur != UINT64_MAX && v.size() * 2 >= W && (cur + 1) * W <= a.seen) {
       std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
       wins.push_back({cur * W, (cur + 1) * W, v[v.size() / 2]});
     }
-    v.clear();
+    if (cur != UINT64_MAX) {
+      if (tv.size() >= 8) wsig.push_back(splog_trend::robust_sigma_d2(tv));   // before the median below reorders tv
+      if (tv.size() * 2 >= W && (cur + 1) * W <= a.seen) twins.push_back({cur * W, (cur + 1) * W, splog_trend::median_inplace(tv)});
+    }
+    v.clear(); tv.clear();
   };
   sd.set_corrupt_handler(on_corrupt_noop, nullptr);
   sd.decode_blocks([&](uint64_t base, const uint32_t* vals, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) {
-      const uint64_t w = (base + i) / W;
+      const uint64_t at = base + i;
+      const uint64_t w = at / W;
       if (w != cur) { flush(); cur = w; }
       double x = raw_value(vals[i], a.fi.dtype);
-      if (std::isfinite(x)) v.push_back(x);
+      if (!std::isfinite(x)) continue;
+      v.push_back(x);
+      while (bp < a.bpos.size() && a.bpos[bp] < at) ++bp;
+      if (bp < a.bpos.size() && a.bpos[bp] == at) continue;   // anomaly: not mainline
+      tv.push_back(x);
+      if (jmain++ % stride == 0) sub.push_back(x);
     }
   });
   flush();
+  {
+    const double sig_pt = wsig.empty() ? 0.0 : splog_trend::median_of(wsig);
+    const double r_pt = sub.empty() ? 0.0 : splog_trend::spread98(std::move(sub));
+    trend_segments(a, sd, idx, std::move(twins), W, sig_pt, r_pt);
+  }
   if (wins.size() < 8) return;
   std::vector<double> m; for (auto& w : wins) m.push_back(w.med);
   std::nth_element(m.begin(), m.begin() + m.size() / 2, m.end());
@@ -611,6 +642,49 @@ static void sustained_levels(Analysis& a, StreamDecoder& sd, const BlockIndex&) 
     L.ok = true; L.s = wins[k].s; L.e = wins[k].e; L.med = wins[k].med; L.xs = wins[i0].s; L.xe = wins[i1].e;
   };
   fill(a.lvl_lo, true); fill(a.lvl_hi, false);
+}
+
+// Trend segments (see splog_trend.hpp), then for each segment the levels just outside it, the anomaly clusters
+// (runs of consecutive B points) and the missing points inside it
+static void trend_segments(Analysis& a, StreamDecoder& sd, const BlockIndex& idx, std::vector<splog_trend::Win>&& wins,
+                           uint64_t W, double sig_pt, double r_pt) {
+  std::vector<uint32_t> buf; std::vector<uint8_t> isb;
+  auto fetch = [&](uint64_t s, uint64_t e, std::vector<double>& out) {
+    e = std::min(e, a.seen);
+    out.assign(e > s ? e - s : 0, NAN);
+    if (out.empty()) return;
+    buf.resize(out.size()); isb.resize(out.size());
+    size_t got = sd.decode_range(s, out.size(), buf.data(), &idx, isb.data());
+    if (got == SIZE_MAX) return;
+    for (size_t i = 0; i < got && i < out.size(); ++i) {
+      if (isb[i]) continue;
+      double x = raw_value(buf[i], a.fi.dtype);
+      if (std::isfinite(x)) out[i] = x;
+    }
+  };
+  a.trend = splog_trend::segments(wins, W, sig_pt, r_pt, a.seen, fetch);
+  const uint64_t k = std::max<uint64_t>(4, std::min<uint64_t>(64, a.seen / 1024));
+  std::vector<double> tmp, fin;
+  auto level = [&](uint64_t s, uint64_t e) {
+    fetch(s, e, tmp); fin.clear();
+    for (double x : tmp) if (!std::isnan(x)) fin.push_back(x);
+    return splog_trend::median_of(fin);
+  };
+  for (auto& sg : a.trend.segs) {
+    Analysis::TrendInfo ti;
+    ti.before = level(sg.s > k ? sg.s - k : 0, sg.s + 1);
+    ti.after = level(sg.e - 1, sg.e - 1 + k);
+    auto it = std::lower_bound(a.bpos.begin(), a.bpos.end(), sg.s);
+    for (uint64_t prev = UINT64_MAX; it != a.bpos.end() && *it < sg.e; ++it) {
+      if (prev == UINT64_MAX || *it != prev + 1) ++ti.spikes;
+      prev = *it;
+    }
+    for (auto& mr : a.miss) {
+      const uint64_t lo = std::max(mr.start, sg.s), hi = std::min(mr.end, sg.e);
+      if (hi > lo) ti.missing += hi - lo;
+    }
+    a.trend_info.push_back(ti);
+  }
 }
 
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
@@ -846,6 +920,35 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
       };
       put_ext("lowest", a.lvl_lo); put_ext("highest", a.lvl_hi);
       o.raw("}");
+    }
+    // trend segments: where the mainline rose or fell consistently, spikes ignored (window medians; see splog_trend.hpp)
+    if (a.trend.computed) {
+      const auto& T = a.trend;
+      o.f(",\"trends\":{\"note\":\"rises and falls of the mainline, spikes ignored: ZigZag over medians of %" PRIu64 "-point windows, keeping the part of each swing that moved consistently; the largest %zu by change are listed. abrupt = done within one window. level_before/after = median just outside the segment, spikes = anomaly clusters inside it. A repeating up-and-down is reported once under oscillation, not as segments. Check with zoom\",\"window\":%" PRIu64, T.W, splog_trend::kMaxLegs, T.W);
+      o.f(",\"no_trend\":%s", T.no_trend ? "true" : "false");
+      if (!T.no_trend) { o.raw(",\"threshold\":"); put_level(o, a, T.h); }
+      o.f(",\"omitted\":%zu,\"oscillation\":", T.omitted);
+      if (!T.osc.ok) o.raw("null");
+      else {
+        o.f("{\"start\":%" PRIu64 ",\"end\":%" PRIu64, T.osc.s, T.osc.e);
+        a.ta.put(o, "start_time", T.osc.s);
+        o.raw(",\"period_points\":"); o.num(std::round(T.osc.period_pts * 10) / 10);
+        if (a.ta.period) { o.raw(",\"period_s\":"); o.num(T.osc.period_pts * a.ta.p); }
+        o.f(",\"cycles\":%ld,\"amplitude\":", T.osc.cycles); put_level(o, a, T.osc.amp);
+        o.raw("}");
+      }
+      o.f(",\"segments_shown\":%zu,\"segments\":[", T.segs.size());
+      for (size_t i = 0; i < T.segs.size(); ++i) {
+        const auto& sg = T.segs[i]; const auto& ti = a.trend_info[i];
+        if (i) o.raw(",");
+        o.f("{\"direction\":\"%s\",\"abrupt\":%s,\"start\":%" PRIu64 ",\"end\":%" PRIu64 ",\"length\":%" PRIu64,
+            sg.up ? "up" : "down", sg.abrupt ? "true" : "false", sg.s, sg.e, sg.e - sg.s);
+        a.ta.put(o, "start_time", sg.s); a.ta.put(o, "end_time", sg.e - 1); a.ta.put_dur(o, "duration_s", sg.e - sg.s);
+        o.raw(",\"level_before\":"); put_level(o, a, ti.before);
+        o.raw(",\"level_after\":"); put_level(o, a, ti.after);
+        o.f(",\"spikes\":%" PRIu64 ",\"missing\":%" PRIu64 "}", ti.spikes, ti.missing);
+      }
+      o.raw("]}");
     }
   }
   o.raw("}");

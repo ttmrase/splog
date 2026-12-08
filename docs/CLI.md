@@ -74,6 +74,18 @@ Main fields:
   value, and the `lowest` / `highest` window with its `extent` (neighbouring windows
   past halfway from typical to the extreme). Slow drifts that the spike / step detector
   does not flag show up here. It always exists, so it is a place to look, not a finding.
+  `trends` (v0.3): where the mainline rose or fell consistently, spikes ignored. The
+  mainline medians of the same windows are scanned with a ZigZag (reversal = 20% of the
+  visible spread, or 10x the noise of a window median if larger); in each swing the part
+  that kept moving is kept, skipping up to 3 windows that make no progress, and pinned to
+  points where a running median passes 5% and 95% of the change. `segments` (largest 12 by
+  change, in index order): `{direction, abrupt, start, end, length, start_time, end_time,
+  duration_s, level_before, level_after, spikes, missing}`; `abrupt` = done within one
+  window, `level_before` / `level_after` = medians just outside the segment, `spikes` =
+  anomaly clusters inside it. `omitted` counts smaller swings left out. A regular
+  up-and-down (for example a daily cycle) is reported once as `oscillation`
+  `{start, end, period_points, period_s, cycles, amplitude}` and removed before the
+  segments are searched. `no_trend: true` when the medians vary less than 10x their noise.
 - `missing`: missing values (NaN). `count`, `runs`, and `missing_runs` (longest 20,
   in index order): `{start, end, length, start_time, duration_s, before, after,
   change}`. `before` / `after` are the mainline medians of up to 64 points just
