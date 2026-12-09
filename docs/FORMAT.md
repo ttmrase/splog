@@ -429,7 +429,7 @@ key). Ed25519 is Monocypher's (RFC 8032, SHA-512).
 | 3 | 0.1 (development) | encoder settings in the file header, block statistics |
 | 4 | 0.1.0 | series information (types, decimals, time axis, unit, name) |
 | 5 | 0.3.1 | time records, order witness, seal version 1 (`--keep-time`, `--seal`) |
-| 6 | 0.4.0 (planned) | default format. SHA-256 block chain with 8-byte per-block links; 512-byte header with the sealer identity (Ed25519 public key + fingerprint), series number; 72-byte block header; 56-byte trailer; seal version 2; Ed25519 signature with the sealer key |
+| 6 | 0.5.0 (planned) | default format. SHA-256 block chain with 8-byte per-block links; 512-byte header with the sealer identity (Ed25519 public key + fingerprint), series number; 72-byte block header; 56-byte trailer; seal version 2; Ed25519 signature with the sealer key |
 
 This page is the specification. A change to the format changes this page and the
 version number first; the implementation follows.
