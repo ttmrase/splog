@@ -44,10 +44,19 @@ splog encode <in|-> <out|-> [options]
 | `--allow-lossy`, `--allow-missing` | accept value changes / store missing values as NaN (float32; missing points go to stream B, never to the mainline) |
 | `--start ISO8601`, `--period 300s\|5min\|1h\|2.5ms\|360Hz` | time axis |
 | `--unit U`, `--name N` | metadata (23 / 63 bytes max) |
-| `--k K`, `--adaptive`, `--level L`, `--version 1..4`, `--quiet` | detector, zstd level, format version |
+| `--k K`, `--adaptive`, `--level L`, `--quiet` | detector, zstd level |
+| `--version 1..6` | format version; default 6 (always chained, with the sealer identity). `--version 4` writes the old format without chain or identity; `--version 5` the old v5 format (with `--keep-time`/`--seal`) |
 | `--detector 1\|2` | detector rules (2 = default since v0.2; 1 = the v0.1 rules, for comparison only; see FORMAT.md) |
-| `--keep-time` | format v5: store every point's time exactly, with the order witness (needs a CSV time column) |
-| `--seal` | format v5: also write a seal (SHA-256 of the file and the order statistics) and print the file's SHA-256; works without a time column too (seal only) |
+| `--keep-time` | store every point's time exactly, with the order witness (needs a CSV time column) |
+| `--seal` | also write a seal (version 2: chain head, order statistics, file length, block count) and print the file's SHA-256 |
+| `--key FILE` | the sealer key (made by `splog keygen`). Without it the default sealer key is used, created on first use (see Keys in FORMAT.md) |
+| `--sign` | also sign the seal with Ed25519 using the sealer key (implies `--seal`) |
+| `--series ID --state FILE` | write the next number of series ID (63 bytes max) into the header; the state file keeps the last number and is updated only after the file was written |
+
+The report is the same as for the old formats: the chain and the key are not mentioned.
+The only exception is the first encode without `--key`, which creates the default key
+and prints its fingerprint once on stderr. With `--seal`/`--sign` the report gives the
+file's SHA-256, and with `--series` the series number.
 
 If the first data rows have missing values, columns that are empty there are checked
 further down to find the value column.
@@ -170,33 +179,80 @@ splog info <file>
 
 Reads only the file header and prints its settings and series metadata. It does not
 verify the data; use `summary` or `verify` for that. Format v5 files add `time_stream`
-and `sealed`.
+and `sealed`. Every file gets `sealer` (`identity` present/absent, `public_key`,
+`public_key_fingerprint`, `signature` unsigned/not_checked); format v6 files also give
+`chain`, `signed`, `series_id` and `series_number`. `summary` ends with the same
+`sealer` object (without `public_key`). Neither checks or judges anything; that is
+`verify`'s job.
 
 ## verify
 
 ```
-splog verify <file> [--expect SHA256] [--tolerance 500ms] [--list N]
+splog verify <file> [--expect SHA256] [--anchor RECORD] [--verify-key KEY.pub] [--tolerance 500ms] [--list N]
+splog verify --dir <folder> [--verify-key KEY.pub] [--tolerance 500ms]
 ```
 
-Reads every block (all CRCs), every time record and the seal, and prints JSON:
+Reads every block (all CRCs), the hash chain, every time record, the seal and the
+signature, and prints JSON. It needs only the file (and the optional key or anchor
+record): no network, no help from the sealer.
 
 | Field | Meaning |
 |---|---|
 | `status` | `ok`, `truncated` or `corrupt` |
 | `file_sha256` | SHA-256 of the whole file |
-| `expect.match` | with `--expect`: whether `file_sha256` equals the value kept elsewhere |
-| `sealed`, `seal.content_sha256_ok`, `seal.stats_match` | the seal's SHA-256 matches the bytes before it; the order statistics in the seal match the data |
+| `chain` | `present`, `status` (`ok`, `broken`, `incomplete`, `absent`), `first_bad_block` (or `file_header_changed`), `blocks_checked`, `head` |
+| `series_id`, `series_number` | format v6 files written with `--series` |
+| `sealed`, `seal` | seal version 1 (`content_sha256_ok`) or 2 (`seal_sha256_ok`, `chain_head_ok`, `file_length_ok`, `block_count_ok`, `flags_ok`); `stats_match`: the order statistics in the seal match the data |
+| `sealer` | `identity` (present/absent), `algorithm`, `public_key`, `public_key_fingerprint`, `fingerprint_ok`, `matches_verify_key` (with `--verify-key`), `signature`, `note` |
+| `signature` | `status`: `unsigned`, `ok`, `mismatch`, or `not_checked` (signed, but no `--verify-key`); `valid_for_embedded_key`: the signature matches the key in the file |
+| `expect.match`, `anchor` | with `--expect` / `--anchor`: whether the file matches the value or record kept elsewhere |
 | `time_stream.complete` | every block has its time record, in order |
 | `order.outliers`, `jumped_ahead`, `late`, `max_lateness_s` | the order witness (see FORMAT.md) |
 | `order.backward_steps`, `max_backward_s` | how often and how far the time went back from one point to the next |
 | `order.witness_ok` | with the listed outliers removed, the times never decrease |
 | `order.outliers_beyond_tolerance` | with `--tolerance`: outliers that jumped ahead or are late by more than the tolerance |
 | `order.listed` | the first N outliers (`--list`, default 20): index, time, kind, lateness_s |
-| `problems`, `verdict` | every failed check; `ok` or `failed` |
+| `problems` | every failed check |
+| `unverified` | everything that could not be checked (a signature without `--verify-key`) |
+| `conformance` | `conforming`, `nonconformities` (no chain, no sealer identity) |
+| `verdict` | `failed`, `nonconforming`, `partial` or `ok` (in that order of precedence) |
 
-Exit code 0 when the verdict is ok, 1 when it failed, 2 for usage or I/O errors.
-Without `--expect`, `ok` means the file is self-consistent, not that it was never
-replaced (see "What a seal does and does not prove" in FORMAT.md).
+| Exit code | Verdict |
+|---:|---|
+| 0 | `ok`: everything the file claims was checked and holds |
+| 1 | `failed`: at least one check failed |
+| 4 | `partial`: nothing failed, but something could not be checked |
+| 5 | `nonconforming`: readable and checked, but no chain or no sealer identity (versions 1–5) |
+| 2 | usage or I/O error |
+
+Without `--expect` or `--anchor`, `ok` means the file is self-consistent, not that it
+was never replaced (see "Trust boundary" in FORMAT.md).
+
+`--dir` checks every splog file in the folder (not subfolders) and adds `series`:
+for each series ID the numbers found, `missing` numbers, `duplicates` and the sealer
+fingerprints. The verdict is the worst of the files, and `failed` if a number is missing.
+
+## anchor
+
+```
+splog anchor <file>
+```
+
+Checks the file and prints one JSON line: `file_sha256`, `bytes`, `format_version`,
+`points`, `seal_sha256`, `chain_head`, `series_id`, `series_number`,
+`sealer_fingerprint`, `conforming`. Keep the line somewhere the writer cannot change
+(a timestamp authority, a repository, a lab notebook); `verify --anchor` takes a file
+with such lines and compares the file with the line for the same `file_sha256`, or the
+last line with the same file name.
+
+## keygen
+
+```
+splog keygen <name>
+```
+
+Writes `<name>.key` (secret, permission 0600) and `<name>.pub` and prints the
+fingerprint. Never overwrites a file and never prints the secret.
 
 In `summary`, format v5 files with time records also get an `order` section (outlier
 counts, the first 5 outliers) and `series.time_axis.exact_times: true`; every `*_time`

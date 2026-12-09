@@ -76,7 +76,16 @@ constexpr uint32_t kTrailer = 24;          // version 2 trailer: magic, block co
 constexpr uint32_t kTrailerMagic = 0x454C5053u;   // "SPLE" (cannot collide with a block's n <= 4096)
 constexpr uint32_t kMagic = 0x474C5053u;   // "SPLG"
 constexpr uint8_t kVersion = 4;           // version written by default (1-3 can also be read and written)
-constexpr uint8_t kVersionMax = 5;        // version 5 = version 4 + extension records (time stream, order witness, seal)
+constexpr uint8_t kVersionMax = 6;        // version 5 = version 4 + extension records (time stream, order witness, seal)
+                                          // version 6 = version 5 + SHA-256 block chain, seal version 2, signature, series number
+constexpr uint32_t kFileHeaderV6 = 512;    // version 6: version 4 header (256 B) + chain method, sealer identity, signature, series number (256 B)
+constexpr uint32_t kFileHeaderMax = kFileHeaderV6;
+constexpr uint32_t kBlockHeaderV6 = 72;    // version 6: version 3 header bytes 0-59 + link (first 8 bytes of H of the previous block) + crcH
+constexpr uint32_t kLinkLen = 8;           // the link only locates the first changed block; the chain head (trailer, seal) is the full SHA-256
+constexpr uint32_t kTrailerV6 = 56;        // version 6: version 2 trailer + chain head (32 B)
+constexpr uint8_t kChainSha256 = 1;        // version 6 chain method: H_i = SHA-256(H_(i-1) || block i bytes || crcH_i)
+constexpr uint8_t kSigNone = 0, kSigEd25519 = 1;
+inline uint32_t trailer_len(int ver) { return ver >= 6 ? kTrailerV6 : kTrailer; }
 // Version 5 extension record (32 B header + payload). Placed before the block it belongs to, and the seal just before the trailer.
 //   0 "SPLX", 4 type (1 time, 2 seal), 5 flags (bit0 payload stored uncompressed), 6 reserved u16,
 //   8 seq (block number; for the seal, the block count), 12 n (points in the block), 16 n_out (order outliers in the block),
@@ -84,7 +93,9 @@ constexpr uint8_t kVersionMax = 5;        // version 5 = version 4 + extension r
 constexpr uint32_t kExtMagic = 0x584C5053u;   // "SPLX" (cannot collide with a block's n <= 4096)
 constexpr uint32_t kExtHeader = 32;
 constexpr uint8_t kExtTime = 1, kExtSeal = 2;
-constexpr uint32_t kSealLen = 104;            // seal payload length (version 1 of the seal)
+constexpr uint32_t kSealLen = 104;            // seal payload length (version 1 of the seal, format v5)
+constexpr uint32_t kSealLenV2 = 216;          // seal version 2 (format v6)
+constexpr uint32_t kSealHashed = 120;         // seal version 2: the seal hash covers payload bytes 0-119
 // file header byte 41 (version 5): bit0 time records present, bit1 sealed
 constexpr uint8_t kExtFlagTime = 1, kExtFlagSeal = 2;
 
@@ -233,9 +244,21 @@ struct FileInfo {
   int det_ver = 1;       // detector rules: 1 = v0.1 (float32 compared as order-preserving integers), 2 = v0.2 (see SepConfig)
   bool has_meta = false;
   SeriesMeta meta{};
-  uint8_t ext = 0;       // version 5: kExtFlagTime / kExtFlagSeal
+  uint8_t ext = 0;       // version 5/6: kExtFlagTime / kExtFlagSeal
+  // version 6
+  uint8_t chain = 0;     // chain method (kChainSha256), 0 before version 6
+  uint8_t sig_alg = 0;   // kSigNone / kSigEd25519
+  bool has_series = false;
+  uint64_t seq = 0;      // series number (1, 2, ...)
+  uint8_t id_alg = 0;    // sealer identity: kSigEd25519 (required for a conforming file), 0 = absent
+  uint8_t sealer_pk[32] = {};   // the sealer's public key
+  uint8_t key_fp[32] = {};      // SHA-256 of the public key, as written
+  bool fp_ok = false;           // key_fp == SHA-256(sealer_pk)
+  char series_id[64] = {};
+  bool has_identity() const { return id_alg != 0; }
   bool has_time_records() const { return (ext & kExtFlagTime) != 0; }
   bool sealed() const { return (ext & kExtFlagSeal) != 0; }
+  bool is_signed() const { return sig_alg != kSigNone; }
 };
 // Looks at the first 16 B and returns the length of the whole file header (0 if invalid)
 inline uint32_t file_header_len(const uint8_t* h) {
@@ -243,6 +266,7 @@ inline uint32_t file_header_len(const uint8_t* h) {
   if (h[4] == 1 || h[4] == 2) return kFileHeader;
   if (h[4] == 3) return kFileHeaderV3;
   if (h[4] == 4 || h[4] == 5) return kFileHeaderV4;
+  if (h[4] == 6) return kFileHeaderV6;
   return 0;
 }
 // Checks and reads the whole file header (file_header_len bytes)
@@ -265,9 +289,23 @@ inline bool parse_file_header(const uint8_t* h, FileInfo& fi) {
     std::memcpy(&fi.k, h + 16, 8); std::memcpy(&fi.sigma0, h + 24, 8); std::memcpy(&fi.step_rule, h + 32, 8);
     fi.det_ver = h[40] >= 2 ? h[40] : 1;   // byte 40 was 0 before v0.2
   }
-  if (fi.version == 5) {
+  if (fi.version >= 5) {
     fi.ext = h[41];
     if (fi.ext & ~(kExtFlagTime | kExtFlagSeal)) return false;
+  }
+  if (fi.version == 6) {
+    if (get_u32(h + 508) != crc32c(0, h + 256, 252)) return false;
+    fi.chain = h[256]; fi.sig_alg = h[257]; fi.id_alg = h[259];
+    if (fi.chain != kChainSha256 || fi.sig_alg > kSigEd25519 || h[258] > 1 || fi.id_alg > kSigEd25519) return false;
+    if (fi.sig_alg != kSigNone && !(fi.ext & kExtFlagSeal)) return false;   // a signature lives in the seal
+    if (fi.sig_alg != kSigNone && fi.id_alg == 0) return false;            // and is made with the sealer's key
+    fi.has_series = h[258] & 1;
+    std::memcpy(&fi.seq, h + 264, 8);
+    std::memcpy(fi.key_fp, h + 272, 32);
+    std::memcpy(fi.series_id, h + 304, 64); fi.series_id[63] = 0;
+    std::memcpy(fi.sealer_pk, h + 368, 32);
+    if (fi.id_alg) { uint8_t fp[32]; Sha256 c; c.update(fi.sealer_pk, 32); c.final(fp); fi.fp_ok = std::memcmp(fp, fi.key_fp, 32) == 0; }
+    if (fi.has_series && (fi.seq == 0 || fi.series_id[0] == 0)) return false;
   }
   if (fi.version >= 4) {
     SeriesMeta& m = fi.meta;
@@ -304,7 +342,7 @@ inline void put_series_meta(uint8_t* h, const SeriesMeta& m) {
   h[67] = m.n_anchors;
   for (int k = 0; k < SeriesMeta::kAnchors; ++k) { std::memcpy(h + 184 + 16 * k, &m.anchor_index[k], 8); std::memcpy(h + 192 + 16 * k, &m.anchor_ns[k], 8); }
 }
-inline uint32_t block_header_len(int ver) { return ver == 1 ? kBlockHeaderV1 : ver == 2 ? kBlockHeaderV2 : kBlockHeaderV3; }   // version 4 blocks are the same as version 3
+inline uint32_t block_header_len(int ver) { return ver == 1 ? kBlockHeaderV1 : ver == 2 ? kBlockHeaderV2 : ver >= 6 ? kBlockHeaderV6 : kBlockHeaderV3; }   // versions 4/5 blocks are the same as version 3
 
 // Block header contents. Version 3 also carries mainline (A) statistics and step info (has_stats).
 //   min_raw / max_raw ... mainline min / max (raw 4 bytes; floats compare in IEEE total order, NaN at the ends)
@@ -318,6 +356,7 @@ struct BlockHdr {
   uint32_t seq = 0, min_raw = 0, max_raw = 0, nsteps = 0, step_pos = 0xFFFF;
   double mean = 0;
   float step_delta = 0;
+  uint8_t link[kLinkLen] = {};   // version 6: first 8 bytes of H of the previous block (H_-1 = SHA-256 of the file header for block 0)
 };
 // Checks and reads a block header (block_header_len(ver) bytes). false means corrupt.
 inline bool parse_block_header(const uint8_t* h, int ver, BlockHdr& b) {
@@ -337,6 +376,7 @@ inline bool parse_block_header(const uint8_t* h, int ver, BlockHdr& b) {
     b.step_pos = static_cast<uint32_t>(h[50] | (h[51] << 8));
     std::memcpy(&b.step_delta, h + 52, 4);
   }
+  if (ver >= 6) std::memcpy(b.link, h + 60, kLinkLen);
   return !(b.n == 0 || b.n > kBlock || b.nb > b.n || b.flags > 3);
 }
 
@@ -365,7 +405,7 @@ inline bool parse_ext_header(const uint8_t* h, ExtHdr& e) {
   e.seq = get_u32(h + 8); e.n = get_u32(h + 12); e.n_out = get_u32(h + 16); e.len = get_u32(h + 20); e.crc = get_u32(h + 24);
   if (e.flags > 1) return false;
   if (e.type == kExtTime) return e.n >= 1 && e.n <= kBlock && e.n_out <= e.n;
-  if (e.type == kExtSeal) return e.len == kSealLen && e.flags == 0;
+  if (e.type == kExtSeal) return (e.len == kSealLen || e.len == kSealLenV2) && e.flags == 0;
   return false;
 }
 inline size_t put_varint(uint8_t* p, uint64_t v) {
@@ -426,25 +466,55 @@ inline bool parse_time_plain(const uint8_t* p, size_t len, uint32_t n, uint32_t 
 //   8 total points, 16 k (order outliers), 24 k_early (outliers above the running maximum of the kept points),
 //   32 largest lateness of the other outliers (ns), 40 backward steps (t_i < t_(i-1)), 48 largest backward step (ns),
 //   56 smallest time, 64 largest time, 72 SHA-256 of every file byte before the seal record (32 B)
+// Seal version 2 payload (kSealLenV2 bytes, format v6):
+//   0 seal version (2), 1 flags (bit0 time records, bit1 order witness, bit2 signed), 2-7 reserved,
+//   8-71 order statistics (as in version 1), 72 chain head (32 B), 104 file length (u64, the whole file),
+//   112 block count (u32), 116 reserved, 120 seal hash = SHA-256 of bytes 0-119 (32 B),
+//   152 Ed25519 signature of the seal hash (64 B; 0 if unsigned)
 struct Seal {
+  uint8_t version = 1;
   uint8_t flags = 0;
   uint64_t total = 0, k = 0, k_early = 0, backward = 0;
   int64_t max_late_ns = 0, max_back_ns = 0, t_min = 0, t_max = 0;
-  uint8_t sha[32] = {};
+  uint8_t sha[32] = {};        // version 1: SHA-256 of every file byte before the seal record
+  // version 2
+  uint8_t chain[32] = {};      // chain head
+  uint64_t file_len = 0;
+  uint32_t nblocks = 0;
+  uint8_t seal_hash[32] = {};  // as stored
+  uint8_t sig[64] = {};
+  bool seal_hash_ok = false;   // parse_seal: the stored seal hash equals SHA-256 of payload bytes 0-119
 };
-inline void put_seal(uint8_t* p, const Seal& s) {
-  std::memset(p, 0, kSealLen);
-  p[0] = 1; p[1] = s.flags;
+inline uint32_t seal_len(const Seal& s) { return s.version >= 2 ? kSealLenV2 : kSealLen; }
+// Writes the payload. Version 2: also computes the seal hash (into s.seal_hash and the payload); the signature is
+// taken from s.sig, so sign s.seal_hash and call again (only bytes 152-215 change).
+inline void put_seal(uint8_t* p, Seal& s) {
+  std::memset(p, 0, seal_len(s));
+  p[0] = s.version; p[1] = s.flags;
   std::memcpy(p + 8, &s.total, 8); std::memcpy(p + 16, &s.k, 8); std::memcpy(p + 24, &s.k_early, 8);
   std::memcpy(p + 32, &s.max_late_ns, 8); std::memcpy(p + 40, &s.backward, 8); std::memcpy(p + 48, &s.max_back_ns, 8);
-  std::memcpy(p + 56, &s.t_min, 8); std::memcpy(p + 64, &s.t_max, 8); std::memcpy(p + 72, s.sha, 32);
+  std::memcpy(p + 56, &s.t_min, 8); std::memcpy(p + 64, &s.t_max, 8);
+  if (s.version < 2) { std::memcpy(p + 72, s.sha, 32); return; }
+  std::memcpy(p + 72, s.chain, 32); std::memcpy(p + 104, &s.file_len, 8); put_u32(p + 112, s.nblocks);
+  Sha256 h; h.update(p, kSealHashed); h.final(s.seal_hash);
+  std::memcpy(p + 120, s.seal_hash, 32);
+  std::memcpy(p + 152, s.sig, 64);
+  s.seal_hash_ok = true;
 }
-inline bool parse_seal(const uint8_t* p, Seal& s) {
-  if (p[0] != 1 || p[1] > 3) return false;
+// Reads a payload of len bytes (kSealLen for version 1, kSealLenV2 for version 2)
+inline bool parse_seal(const uint8_t* p, uint32_t len, Seal& s) {
+  s = Seal{};
+  s.version = p[0];
+  if (!((s.version == 1 && len == kSealLen && p[1] <= 3) || (s.version == 2 && len == kSealLenV2 && p[1] <= 7))) return false;
   s.flags = p[1];
   std::memcpy(&s.total, p + 8, 8); std::memcpy(&s.k, p + 16, 8); std::memcpy(&s.k_early, p + 24, 8);
   std::memcpy(&s.max_late_ns, p + 32, 8); std::memcpy(&s.backward, p + 40, 8); std::memcpy(&s.max_back_ns, p + 48, 8);
-  std::memcpy(&s.t_min, p + 56, 8); std::memcpy(&s.t_max, p + 64, 8); std::memcpy(s.sha, p + 72, 32);
+  std::memcpy(&s.t_min, p + 56, 8); std::memcpy(&s.t_max, p + 64, 8);
+  if (s.version == 1) { std::memcpy(s.sha, p + 72, 32); return true; }
+  std::memcpy(s.chain, p + 72, 32); std::memcpy(&s.file_len, p + 104, 8); s.nblocks = get_u32(p + 112);
+  std::memcpy(s.seal_hash, p + 120, 32); std::memcpy(s.sig, p + 152, 64);
+  uint8_t h[32]; Sha256 c; c.update(p, kSealHashed); c.final(h);
+  s.seal_hash_ok = std::memcmp(h, s.seal_hash, 32) == 0;
   return true;
 }
 
@@ -783,6 +853,19 @@ struct EncConfig {
   uint64_t noutliers = 0;
   bool seal = false;                   // write a seal record (SHA-256 of the file so far + the order statistics in seal_stats)
   Seal seal_stats{};                   // order statistics for the seal (sha and total are filled in by the encoder)
+  // Version 6 (written whenever times / seal / chain / sign / series is set, unless version == 5 asks for the old format):
+  bool chain = false;                  // SHA-256 block chain without anything else (it is always on in version 6)
+  // Sealer identity: the sealer's Ed25519 public key, written into the header with its SHA-256 fingerprint
+  // (a conforming version 6 file always has one).
+  bool identity = false;
+  uint8_t sealer_pk[32] = {};
+  // Signature with the same key: sign(user, seal hash, signature) is called once in finish(). Needs the identity and
+  // implies a seal. The core has no cryptography of its own beyond SHA-256 (the caller brings Ed25519).
+  bool (*sign)(void* user, const uint8_t msg[32], uint8_t sig[64]) = nullptr;
+  void* sign_user = nullptr;
+  bool series = false;                 // series number
+  uint64_t seq = 0;                    // 1, 2, ...
+  char series_id[64] = {};             // UTF-8, up to 63 bytes
 };
 
 // File header (16 B): "SPLG", version, type, reserved x2, points per block, [v2] crc32c(first 12 B)
@@ -828,12 +911,23 @@ class Encoder {
         if (ZSTD_isError(ZSTD_CCtx_setParameter(cctx_, kv.first, kv.second))) return false;
     }
     reset_block();
-    total_ = 0; total_in_ = 0; nb_total_ = 0; bytes_ = 0; nblocks_ = 0; chain_ = 0;
+    total_ = 0; total_in_ = 0; nb_total_ = 0; bytes_ = 0; nblocks_ = 0; chain_crc_ = 0;
     ver_ = !c.checksum ? 1 : (c.version == 2 ? 2 : c.version == 3 ? 3 : 4);
     ext_ = 0; wcur_ = 0; sha_.reset(); fsha_.reset(); hash_file_ = c.checksum && c.seal; fsha_ready_ = false;
-    if (c.checksum && (c.times || c.seal)) {
-      ver_ = 5;
-      ext_ = static_cast<uint8_t>((c.times ? kExtFlagTime : 0) | (c.seal ? kExtFlagSeal : 0));
+    chain_.reset(); chain_feed_ = false; std::memset(hprev_, 0, 32); seal_on_ = false;
+    const bool sealing = c.seal || c.sign;
+    if (c.checksum && (c.times || sealing || c.chain || c.series || c.identity)) {
+      if (c.version == 5) {                        // the old format, kept for compatibility tests
+        if (c.chain || c.sign || c.series || c.identity) return false;
+        ver_ = 5;
+      } else {
+        ver_ = 6;
+        hash_file_ = sealing;                      // whole-file SHA-256 only for sealed files (anchor computes it otherwise)
+        if (c.series && (c.seq == 0 || c.series_id[0] == 0)) return false;
+        if (c.sign && !c.identity) return false;
+      }
+      ext_ = static_cast<uint8_t>((c.times ? kExtFlagTime : 0) | (sealing ? kExtFlagSeal : 0));
+      seal_on_ = sealing;
     }
     hdr_written_ = false;
     // The version 3 file header records the sigma0 actually used, so it is delayed until just before the first block
@@ -855,27 +949,46 @@ class Encoder {
     if (cnt_ > 0) flush();
     if (!hdr_written_ && !err_) write_file_header();
     if (cfg_.times && total_ != cfg_.ntimes) err_ = true;   // every point needs a time
-    if ((ext_ & kExtFlagSeal) && !err_) {
+    chain_feed_ = false;                             // the seal and the trailer are not part of any block
+    if (seal_on_ && !err_) {
       Seal s = cfg_.seal_stats;
       s.total = total_;
-      sha_.final(s.sha);
-      ext_ &= static_cast<uint8_t>(~kExtFlagSeal);   // stop hashing
-      uint8_t pl[kSealLen];
+      uint8_t pl[kSealLenV2];
+      if (ver_ == 5) {
+        s.version = 1;
+        sha_.final(s.sha);
+      } else {
+        s.version = 2;
+        if (cfg_.times) s.flags |= 1;
+        if (cfg_.sign) s.flags |= 4;
+        std::memcpy(s.chain, hprev_, 32);
+        s.nblocks = nblocks_;
+        s.file_len = bytes_ + kExtHeader + kSealLenV2 + kTrailerV6;
+      }
+      ext_ &= static_cast<uint8_t>(~kExtFlagSeal);   // stop hashing (version 5)
       put_seal(pl, s);
-      ExtHdr e; e.type = kExtSeal; e.seq = nblocks_; e.len = kSealLen; e.crc = crc32c(0, pl, kSealLen);
+      if (ver_ >= 6 && cfg_.sign) {
+        if (!cfg_.sign(cfg_.sign_user, s.seal_hash, s.sig)) { err_ = true; return false; }
+        put_seal(pl, s);
+      }
+      std::memcpy(seal_hash_, s.seal_hash, 32);
+      const uint32_t sl = seal_len(s);
+      ExtHdr e; e.type = kExtSeal; e.seq = nblocks_; e.len = sl; e.crc = crc32c(0, pl, sl);
       uint8_t eh[kExtHeader];
       put_ext_header(eh, e);
-      out(eh, kExtHeader) && out(pl, kSealLen);
+      out(eh, kExtHeader) && out(pl, sl);
     }
     if (ver_ >= 2 && !err_) {
-      uint8_t t[kTrailer];
+      uint8_t t[kTrailerV6];
+      const uint32_t tl = trailer_len(ver_);
       put_u32(t, kTrailerMagic);
       put_u32(t + 4, nblocks_);
       uint64_t tot = total_;
       std::memcpy(t + 8, &tot, 8);
-      put_u32(t + 16, chain_);
-      put_u32(t + 20, crc32c(0, t, 20));
-      out(t, sizeof t);
+      put_u32(t + 16, chain_crc_);
+      if (ver_ >= 6) std::memcpy(t + 20, hprev_, 32);
+      put_u32(t + tl - 4, crc32c(0, t, tl - 4));
+      out(t, tl);
     }
     if (hash_file_ && !err_) { fsha_.final(fsha_out_); fsha_ready_ = true; }
     return !err_;
@@ -884,9 +997,13 @@ class Encoder {
   uint64_t significant_steps() const { return sep_.significant_steps(); }
   uint64_t bytes_written() const { return bytes_; }
   double sigma0() const { return sep_.sigma0(); }
-  // sealed files: SHA-256 of the whole file as written (after finish())
+  // sealed files and every version 6 file: SHA-256 of the whole file as written (after finish())
   bool file_sha_ready() const { return fsha_ready_; }
   std::string file_sha_hex() const { return Sha256::hex(fsha_out_); }
+  // version 6 (after finish()): chain head, and the seal hash of a sealed file
+  int version() const { return ver_; }
+  std::string chain_head_hex() const { return Sha256::hex(hprev_); }
+  std::string seal_hash_hex() const { return Sha256::hex(seal_hash_); }
 
  private:
   struct BlockSink {
@@ -899,14 +1016,15 @@ class Encoder {
 
   bool out(const void* p, size_t n) {
     if (!w_.write || !w_.write(w_.user, p, n)) { err_ = true; return false; }
-    if (ext_ & kExtFlagSeal) sha_.update(p, n);
+    if (ver_ == 5 && (ext_ & kExtFlagSeal)) sha_.update(p, n);
+    if (chain_feed_) chain_.update(p, n);
     if (hash_file_) fsha_.update(p, n);
     bytes_ += n;
     return true;
   }
   bool write_file_header() {
     hdr_written_ = true;
-    uint8_t h[kFileHeaderV4] = {};
+    uint8_t h[kFileHeaderMax] = {};
     put_u32(h, kMagic);
     h[4] = static_cast<uint8_t>(ver_);
     h[5] = static_cast<uint8_t>(cfg_.sep.dtype);
@@ -923,10 +1041,25 @@ class Encoder {
       put_u32(h + 44, crc32c(0, h, 44));
       return out(h, kFileHeaderV3);
     }
-    if (ver_ == 5) h[41] = static_cast<uint8_t>(ext_ | (cfg_.seal ? kExtFlagSeal : 0));
+    if (ver_ >= 5) h[41] = static_cast<uint8_t>(ext_ | (seal_on_ ? kExtFlagSeal : 0));
     put_series_meta(h, cfg_.meta);
     put_u32(h + 252, crc32c(0, h, 252));
-    return out(h, kFileHeaderV4);
+    if (ver_ < 6) return out(h, kFileHeaderV4);
+    h[256] = kChainSha256;
+    h[257] = cfg_.sign ? kSigEd25519 : kSigNone;
+    h[258] = cfg_.series ? 1 : 0;
+    if (cfg_.series) { std::memcpy(h + 264, &cfg_.seq, 8); std::memcpy(h + 304, cfg_.series_id, 63); }
+    if (cfg_.identity) {
+      h[259] = kSigEd25519;
+      Sha256 c; c.update(cfg_.sealer_pk, 32); c.final(h + 272);
+      std::memcpy(h + 368, cfg_.sealer_pk, 32);
+    }
+    put_u32(h + 508, crc32c(0, h + 256, 252));
+    // H_-1 = SHA-256(file header); the chain context then starts block 0 with it
+    chain_.reset(); chain_.update(h, kFileHeaderV6); chain_.final(hprev_);
+    if (!out(h, kFileHeaderV6)) return false;
+    chain_.reset(); chain_.update(hprev_, 32); chain_feed_ = true;
+    return true;
   }
   void reset_block() {
     cnt_ = 0; na_ = 0; nb_ = 0; ngap_ = 0; prev_ = 0; lastb_ = -1;
@@ -998,7 +1131,7 @@ class Encoder {
     size_t lb = pack(plain_, ngap_ + static_cast<size_t>(nb_) * 4, outB_, kCapB, sb);
     if (err_) return;
     if (cfg_.times && !write_time_record()) return;
-    uint8_t h[kBlockHeaderV3] = {};
+    uint8_t h[kBlockHeaderV6] = {};
     put_u32(h, cnt_); put_u32(h + 4, nb_);
     put_u32(h + 8, static_cast<uint32_t>(la)); put_u32(h + 12, static_cast<uint32_t>(lb));
     put_u32(h + 16, (sa ? 1u : 0u) | (sb ? 2u : 0u));
@@ -1019,11 +1152,17 @@ class Encoder {
       float sd = static_cast<float>(stepdelta_);
       std::memcpy(h + 52, &sd, 4);
     }
+    if (ver_ >= 6) std::memcpy(h + 60, hprev_, kLinkLen);
     if (ver_ >= 2) {
       put_u32(h + hl - 4, crc32c(0, h, hl - 4));
-      chain_ = crc32c(chain_, h + hl - 4, 4);
+      chain_crc_ = crc32c(chain_crc_, h + hl - 4, 4);
     }
     out(h, hl) && out(outA_, la) && out(outB_, lb);
+    if (ver_ >= 6) {                             // H_i = SHA-256(H_(i-1) || time record || block || crcH_i)
+      chain_.update(h + hl - 4, 4);
+      chain_.final(hprev_);
+      chain_.reset(); chain_.update(hprev_, 32);
+    }
     total_ += cnt_;
     ++nblocks_;
     reset_block();
@@ -1037,7 +1176,7 @@ class Encoder {
   Separator<BlockSink> sep_{};
   BlockSink sink_{nullptr};
   uint64_t total_ = 0, total_in_ = 0, nb_total_ = 0, bytes_ = 0;
-  uint32_t nblocks_ = 0, chain_ = 0;
+  uint32_t nblocks_ = 0, chain_crc_ = 0;
   int ver_ = 3;
   bool hdr_written_ = false;
   uint32_t mind_ = 0xFFFFFFFFu, maxd_ = 0, nstepb_ = 0, steppos_ = 0xFFFF;   // version 3 block statistics
@@ -1056,6 +1195,10 @@ class Encoder {
   Sha256 sha_{}, fsha_{};
   bool hash_file_ = false, fsha_ready_ = false;
   uint8_t fsha_out_[32]{};
+  // version 6
+  Sha256 chain_{};
+  bool chain_feed_ = false, seal_on_ = false;
+  uint8_t hprev_[32]{}, seal_hash_[32]{};
   uint32_t outpos_[kBlock]{};
   uint8_t tplain_[kMaxTimePlain]{};
   uint8_t tout_[ZSTD_COMPRESSBOUND(kMaxTimePlain)]{};
@@ -1167,10 +1310,11 @@ class Decoder {
   bool next_block(size_t off, Walk& w, size_t rem) {
     if (rem == 0) { status_ = Status::Truncated; return false; }          // no trailer
     if (rem >= 4 && get_u32(data_ + off) == kTrailerMagic) {
-      if (rem < kTrailer) { status_ = Status::Truncated; return false; }
+      const uint32_t tl = trailer_len(ver_);
+      if (rem < tl) { status_ = Status::Truncated; return false; }
       const uint8_t* t = data_ + off;
       uint64_t tot; std::memcpy(&tot, t + 8, 8);
-      bool ok = rem == kTrailer && get_u32(t + 20) == crc32c(0, t, 20) && get_u32(t + 4) == w.nblocks &&
+      bool ok = rem == tl && get_u32(t + tl - 4) == crc32c(0, t, tl - 4) && get_u32(t + 4) == w.nblocks &&
                 tot == w.total && get_u32(t + 16) == w.chain;
       status_ = ok ? Status::Ok : Status::Corrupt;
       return false;
@@ -1364,7 +1508,7 @@ class StreamDecoder {
   // The Reader must be at the start of the file. Reads and checks the file header.
   bool open(Reader r) {
     r_ = r; pos_ = 0; status_ = Status::Corrupt; fail_ = Fail::FileHeader; fail_blk_ = 0;
-    uint8_t h[kFileHeaderV4];
+    uint8_t h[kFileHeaderMax];
     size_t g = rd(h, kFileHeader);
     if (g == SIZE_MAX) { status_ = Status::IoError; return false; }
     if (g < kFileHeader) return false;
@@ -1378,6 +1522,7 @@ class StreamDecoder {
     if (!parse_file_header(h, info_)) return false;
     ver_ = info_.version;
     dtype_ = info_.dtype;
+    if (ver_ >= 6) { Sha256 c; c.update(h, hl); c.final(hhdr_); }   // H_-1
     status_ = Status::Ok; fail_ = Fail::None;
     return true;
   }
@@ -1385,6 +1530,20 @@ class StreamDecoder {
   int version() const { return ver_; }
   const FileInfo& info() const { return info_; }
   Status status() const { return status_; }
+  // Version 6 hash chain. With set_chain_check(true), decode_blocks recomputes H_i over every byte it reads and compares
+  // it with the link in the next block header and with the trailer. In tolerant mode it reads (instead of skipping) the
+  // payload of a damaged block so that the chain can go on past it.
+  //   chain_checked() ... the chain was followed (version 6, decode_blocks, chain check on)
+  //   chain_complete() ... it was followed to a valid trailer (the whole file is covered)
+  //   chain_first_bad() ... -2: no mismatch found, -1: the file header changed, i: block i changed (first one)
+  //   chain_head() ... the recomputed head (H of the last block read)
+  void set_chain_check(bool on) { chain_on_ = on; }
+  bool chain_checked() const { return chain_ran_; }
+  bool chain_complete() const { return chain_done_; }
+  int64_t chain_first_bad() const { return chain_bad_; }
+  uint64_t chain_blocks() const { return chain_nb_; }
+  const uint8_t* chain_head() const { return chain_h_; }
+  const uint8_t* trailer_head() const { return trailer_ + 20; }   // version 6, after a walk that reached the trailer
   // Reason and block number of the last corruption (for trailer reasons, the block count = trailer position)
   Fail fail_reason() const { return fail_; }
   uint64_t fail_block() const { return fail_blk_; }
@@ -1530,7 +1689,7 @@ class StreamDecoder {
   int read_header() {
     if (ver_ >= 5) return read_header_v5();
     blk_pos_ = pos_;
-    uint8_t h[kBlockHeaderV3];
+    uint8_t h[kBlockHeaderV6];
     const size_t hl = block_header_len(ver_);
     size_t g = rd(h, hl);
     if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
@@ -1558,7 +1717,7 @@ class StreamDecoder {
   // Version 5: extension records may come before a block header or the trailer. Reads the magic first so that
   // nothing past a record is consumed.
   int read_header_v5() {
-    uint8_t h[kBlockHeaderV3];
+    uint8_t h[kBlockHeaderV6];
     const size_t hl = block_header_len(ver_);
     for (;;) {
       const uint64_t at = pos_;
@@ -1568,15 +1727,16 @@ class StreamDecoder {
       const uint32_t m = get_u32(h);
       if (m == kTrailerMagic) {
         trailer_seen_ = true;
-        g = rd(h + 4, kTrailer - 4);
+        const uint32_t tl = trailer_len(ver_);
+        std::memcpy(trailer_, h, 4);
+        g = rd(trailer_ + 4, tl - 4);
         if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
-        if (g < kTrailer - 4) { status_ = Status::Truncated; return 0; }
+        if (g < tl - 4) { status_ = Status::Truncated; return 0; }
         uint8_t extra;
         const size_t x = rd(&extra, 1);
         if (x == SIZE_MAX) { status_ = Status::IoError; return -1; }
         if (x == 1) { fail(Fail::ExtraBytes); return -1; }
-        std::memcpy(trailer_, h, kTrailer);
-        if (get_u32(h + 20) != crc32c(0, h, 20)) { fail(Fail::TrailerCrc); return -1; }
+        if (get_u32(trailer_ + tl - 4) != crc32c(0, trailer_, tl - 4)) { fail(Fail::TrailerCrc); return -1; }
         status_ = Status::Ok;
         return 0;
       }
@@ -1589,6 +1749,7 @@ class StreamDecoder {
         g = rd(ext_comp_, e.len);
         if (g == SIZE_MAX) { status_ = Status::IoError; return -1; }
         if (g < e.len) { status_ = Status::Truncated; return 0; }
+        if (chain_act_ && e.type == kExtTime) { chain_ctx_.update(h, kExtHeader); chain_ctx_.update(ext_comp_, e.len); }
         if (crc32c(0, ext_comp_, e.len) != e.crc) { fail(Fail::ExtCrc); return -1; }
         if (on_ext_ && !deliver_ext(e, at)) { fail(Fail::ExtDecode); return -1; }
         continue;
@@ -1600,6 +1761,11 @@ class StreamDecoder {
       if (get_u32(h + hl - 4) != crc32c(0, h, hl - 4)) { fail(Fail::HeaderCrc); return -1; }
       if (!parse_block_header(h, ver_, b_) || b_.la > Encoder::kCapA || b_.lb > Encoder::kCapB) { fail(Fail::HeaderInvalid); return -1; }
       last_crch_ = b_.crcH;
+      if (chain_act_) {
+        // the link must be H of the previous block (H_-1 for block 0); otherwise the previous block (or the file header) changed
+        if (std::memcmp(b_.link, chain_h_, kLinkLen) != 0 && chain_bad_ == -2) chain_bad_ = static_cast<int64_t>(cur_blk_) - 1;
+        chain_ctx_.update(h, hl);
+      }
       return 1;
     }
   }
@@ -1607,7 +1773,7 @@ class StreamDecoder {
     ExtRec r;
     r.type = e.type; r.seq = e.seq; r.n = e.n; r.n_out = e.n_out; r.offset = at;
     if (e.type == kExtSeal) {
-      if (!parse_seal(ext_comp_, r.seal)) return false;
+      if (!parse_seal(ext_comp_, e.len, r.seal)) return false;
     } else {
       size_t got;
       if (e.flags & 1) {
@@ -1634,6 +1800,7 @@ class StreamDecoder {
   int read_a() {   // 1 / 0 (cut) / -1 (corrupt, IO)
     int r = read_payload(b_.la);
     if (r <= 0) return r;
+    if (chain_act_) chain_ctx_.update(comp_, b_.la);
     if (ver_ >= 2 && crc32c(0, comp_, b_.la) != b_.crcA) { fail(Fail::CrcA); return -1; }
     const uint32_t na = b_.n - b_.nb;
     const size_t want = static_cast<size_t>(na) * 4;
@@ -1650,6 +1817,7 @@ class StreamDecoder {
   int read_b() {
     int r = read_payload(b_.lb);
     if (r <= 0) return r;
+    if (chain_act_) chain_ctx_.update(comp_, b_.lb);
     if (ver_ >= 2 && crc32c(0, comp_, b_.lb) != b_.crcB) { fail(Fail::CrcB); return -1; }
     if (b_.nb == 0) { if (b_.lb != 0) { fail(Fail::DecodeB); return -1; } return 1; }
     size_t got;
@@ -1704,12 +1872,22 @@ class StreamDecoder {
     bool had_corrupt = false;
     trailer_seen_ = false; trailer_ok_ = false; trailer_total_ = 0;
     fail_ = Fail::None; skipped_ = 0; end_status_ = Status::Ok;
+    // version 6 chain: followed only when every byte is read (full decode)
+    chain_act_ = chain_on_ && ver_ >= 6 && want_a && want_b;
+    chain_ran_ = chain_act_; chain_done_ = false; chain_bad_ = -2; chain_nb_ = 0;
+    if (chain_act_) { std::memcpy(chain_h_, hhdr_, 32); chain_ctx_.reset(); chain_ctx_.update(chain_h_, 32); }
     // whether payload corruption can be skipped (tolerant mode, v2/v3, seek available, header CRC passed)
-    auto tolerate = [&](uint64_t here, uint64_t nb, uint64_t tot) -> bool {
+    // a_failed: payload A was damaged, so B has not been read yet (read it for the chain instead of seeking past it)
+    auto tolerate = [&](uint64_t here, uint64_t nb, uint64_t tot, bool a_failed) -> bool {
       if (!on_corrupt_ || ver_ < 2 || !r_.seek || !fail_is_payload(fail_)) return false;
       on_corrupt_(on_corrupt_user_, nb, tot, b_.n, fail_);
       (void)here;
-      if (!seek_to(blk_pos_ + block_header_len(ver_) + b_.la + b_.lb)) return false;
+      if (chain_act_ && a_failed) {
+        const int r = read_payload(b_.lb);
+        if (r < 0) return false;
+        if (r > 0) chain_ctx_.update(comp_, b_.lb);
+        else if (!seek_to(blk_pos_ + block_header_len(ver_) + b_.la + b_.lb)) return false;
+      } else if (!seek_to(blk_pos_ + block_header_len(ver_) + b_.la + b_.lb)) return false;
       status_ = Status::Ok;
       had_corrupt = true;
       ++skipped_;
@@ -1746,24 +1924,31 @@ class StreamDecoder {
       bool skipped_tail = false, bad = false;
       if (want_a) {
         int a = read_a();
-        if (a < 0) { if (!tolerate(here, nblocks, total)) return false; bad = true; skipped_tail = true; }
+        if (a < 0) { if (!tolerate(here, nblocks, total, true)) return false; bad = true; skipped_tail = true; }
         else if (a == 0) break;
       } else if (verify_a_ && ver_ >= 2) {
         int a = read_payload(b_.la);
         if (a < 0) return false;
         if (a == 0) break;
-        if (crc32c(0, comp_, b_.la) != b_.crcA) { fail(Fail::CrcA); if (!tolerate(here, nblocks, total)) return false; bad = true; skipped_tail = true; }
+        if (crc32c(0, comp_, b_.la) != b_.crcA) { fail(Fail::CrcA); if (!tolerate(here, nblocks, total, true)) return false; bad = true; skipped_tail = true; }
       } else { if (!skip(b_.la)) { if (status_ == Status::Truncated) break; return false; } skipped_tail = b_.la > 0 && r_.seek; }
       if (!bad) {
         if (want_b) {
           int b = read_b();
-          if (b < 0) { if (!tolerate(here, nblocks, total)) return false; bad = true; skipped_tail = true; }
+          if (b < 0) { if (!tolerate(here, nblocks, total, false)) return false; bad = true; skipped_tail = true; }
           else if (b == 0) break;
           else skipped_tail = skipped_tail && b_.lb == 0;
         } else { if (!skip(b_.lb)) { if (status_ == Status::Truncated) break; return false; } skipped_tail = skipped_tail || (b_.lb > 0 && r_.seek); }
       }
       last_here = here;
       last_skipped = skipped_tail;
+      if (chain_act_) {                          // H_i = SHA-256(H_(i-1) || time record || block || crcH_i)
+        uint8_t c4[4]; put_u32(c4, b_.crcH);
+        chain_ctx_.update(c4, 4);
+        chain_ctx_.final(chain_h_);
+        chain_ctx_.reset(); chain_ctx_.update(chain_h_, 32);
+        ++chain_nb_;
+      }
       if (!bad) on_block(total);
       prev_n = b_.n;
       ++nblocks;
@@ -1772,6 +1957,10 @@ class StreamDecoder {
     }
     // end check (v2: compare the trailer contents)
     if (ver_ >= 2 && status_ == Status::Ok) {
+      if (chain_act_) {                          // the trailer holds the head: H of the last block
+        if (std::memcmp(trailer_ + 20, chain_h_, 32) != 0 && chain_bad_ == -2) chain_bad_ = static_cast<int64_t>(nblocks) - 1;
+        chain_done_ = true;
+      }
       uint64_t tot; std::memcpy(&tot, trailer_ + 8, 8);
       if (get_u32(trailer_ + 4) != nblocks || tot != total || get_u32(trailer_ + 16) != chain) return fail(Fail::TrailerMismatch);
       trailer_ok_ = true; trailer_total_ = tot;
@@ -1805,7 +1994,13 @@ class StreamDecoder {
   bool verify_a_ = false;
   void* on_corrupt_user_ = nullptr;
   uint32_t last_crch_ = 0;
-  uint8_t trailer_[kTrailer]{};
+  uint8_t trailer_[kTrailerV6]{};
+  // version 6 chain
+  bool chain_on_ = false, chain_act_ = false, chain_ran_ = false, chain_done_ = false;
+  int64_t chain_bad_ = -2;
+  uint64_t chain_nb_ = 0;
+  uint8_t hhdr_[32]{}, chain_h_[32]{};
+  Sha256 chain_ctx_{};
   uint64_t blk_pos_ = 0;
   ExtHandler on_ext_ = nullptr;
   void* on_ext_user_ = nullptr;

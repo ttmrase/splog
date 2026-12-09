@@ -11,6 +11,7 @@
 //   - u8fopen / u8remove / u8replace / u8is_special: UTF-8 のパスを受け取る（Windows は _wfopen などに渡す）
 //   - set_binary_stdout / set_binary_stdin / set_console_utf8、lang_ja / TR（メッセージの言語）
 #pragma once
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -25,11 +26,18 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <bcrypt.h>
 #include <fcntl.h>
 #include <io.h>
 #if defined(_MSC_VER) || defined(__clang__)
 #pragma comment(lib, "shell32.lib")   // CommandLineToArgvW
+#pragma comment(lib, "bcrypt.lib")    // BCryptGenRandom
 #endif
+#else
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace splog_platform {
@@ -154,6 +162,118 @@ inline bool lang_ja() {
     }
   }
   return v == 1;
+}
+
+// ---- version 6 helpers (keygen, series state, verify --dir)
+// Cryptographically secure random bytes from the OS (BCryptGenRandom / /dev/urandom)
+inline bool os_random(void* dst, size_t n) {
+#if defined(_WIN32)
+  return BCryptGenRandom(nullptr, static_cast<PUCHAR>(dst), static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+  FILE* f = std::fopen("/dev/urandom", "rb");
+  if (!f) return false;
+  const bool ok = std::fread(dst, 1, n, f) == n;
+  std::fclose(f);
+  return ok;
+#endif
+}
+inline bool u8exists(const std::string& path) {
+#if defined(_WIN32)
+  return GetFileAttributesW(widen(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+  struct stat st;
+  return ::stat(path.c_str(), &st) == 0;
+#endif
+}
+// Creates a new file that only the owner can read (0600 on Linux/macOS); fails if it exists. Windows: the folder's
+// permissions apply. Writes the bytes and closes it.
+inline bool u8write_new_private(const std::string& path, const std::string& data) {
+#if defined(_WIN32)
+  FILE* f = _wfopen(widen(path).c_str(), L"wbx");
+  if (!f) return false;
+  const bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+  return std::fclose(f) == 0 && ok;
+#else
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd < 0) return false;
+  size_t done = 0;
+  while (done < data.size()) {
+    const ssize_t w = ::write(fd, data.data() + done, data.size() - done);
+    if (w <= 0) { ::close(fd); return false; }
+    done += static_cast<size_t>(w);
+  }
+  return ::close(fd) == 0;
+#endif
+}
+// Regular files directly in a folder (names only, sorted). false if the folder cannot be read.
+inline bool list_files(const std::string& dir, std::vector<std::string>& names) {
+  names.clear();
+#if defined(_WIN32)
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(widen(dir + "\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  do {
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(narrow(fd.cFileName));
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+#else
+  DIR* d = ::opendir(dir.c_str());
+  if (!d) return false;
+  while (dirent* e = ::readdir(d)) {
+    const std::string n = e->d_name;
+    if (n == "." || n == "..") continue;
+    struct stat st;
+    if (::stat((dir + "/" + n).c_str(), &st) == 0 && S_ISREG(st.st_mode)) names.push_back(n);
+  }
+  ::closedir(d);
+#endif
+  std::sort(names.begin(), names.end());
+  return true;
+}
+// Creates a folder and its parents (no error if it exists)
+inline bool u8mkdirs(const std::string& path) {
+  if (path.empty() || u8exists(path)) return true;
+  const size_t k = path.find_last_of("/\\");
+  if (k != std::string::npos && k > 0 && !(k == 2 && path[1] == ':')) { if (!u8mkdirs(path.substr(0, k))) return false; }
+#if defined(_WIN32)
+  return CreateDirectoryW(widen(path).c_str(), nullptr) != 0 || GetLastError() == ERROR_ALREADY_EXISTS;
+#else
+  return ::mkdir(path.c_str(), 0700) == 0 || errno == EEXIST;
+#endif
+}
+// Per-user configuration folder for splog: %APPDATA%\splog on Windows, $XDG_CONFIG_HOME/splog or ~/.config/splog
+// elsewhere. Empty if none can be found.
+inline std::string config_dir() {
+#if defined(_WIN32)
+  const wchar_t* a = _wgetenv(L"APPDATA");
+  if (a && *a) return narrow(a) + "\\splog";
+  return "";
+#else
+  const char* x = std::getenv("XDG_CONFIG_HOME");
+  if (x && *x) return std::string(x) + "/splog";
+  const char* h = std::getenv("HOME");
+  if (h && *h) return std::string(h) + "/.config/splog";
+  return "";
+#endif
+}
+inline std::string u8getenv(const char* name) {
+#if defined(_WIN32)
+  const wchar_t* v = _wgetenv(widen(name).c_str());
+  return v ? narrow(v) : std::string();
+#else
+  const char* v = std::getenv(name);
+  return v ? std::string(v) : std::string();
+#endif
+}
+inline std::string path_join(const std::string& dir, const std::string& name) {
+  if (dir.empty()) return name;
+  const char c = dir.back();
+  if (c == '/' || c == '\\') return dir + name;
+#if defined(_WIN32)
+  return dir + "\\" + name;
+#else
+  return dir + "/" + name;
+#endif
 }
 
 }  // namespace splog_platform

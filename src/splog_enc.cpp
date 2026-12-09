@@ -16,7 +16,7 @@
 // they are allowed, and the file records how many points changed and the largest absolute error.
 // Time axis: start time and period (median interval) come from the time column. --start ISO8601 and
 // --period 300s|5min|360Hz set or override them.
-// Other: --unit U, --name NAME, --k K, --adaptive, --level L, --version V (1-4, default 4), --quiet,
+// Other: --unit U, --name NAME, --k K, --adaptive, --level L, --version V (1-6, default 6; 1-5 write the old formats), --quiet,
 //        --detector 1|2 (detector rules; 2 = default since v0.2, 1 = the v0.1 rules, only for comparison)
 // Exit codes: 0 ok, 2 usage / IO / parse error, 3 refused because values would change
 // Messages: English by default, Japanese with SPLOG_LANG=ja or a Japanese locale.
@@ -40,7 +40,7 @@
 // 値が変わる変換（float64 → float32、小数 → float32）は既定では拒否する。--allow-lossy で許可すると、
 // 変わった点の数と最大の絶対誤差をファイルに記録する。
 // 時間軸: 時刻列から開始時刻と周期（間隔の中央値）を求める。--start ISO8601、--period 300s|5min|360Hz で指定・上書き
-// その他: --unit 単位、--name 系列名、--k K、--adaptive、--level L、--version V（1〜4、既定 4）、--quiet、
+// その他: --unit 単位、--name 系列名、--k K、--adaptive、--level L、--version V（1〜6、既定 6。1〜5 は旧形式）、--quiet、
 //         --detector 1|2（検出器の規則。2 が v0.2 からの既定、1 は v0.1 の規則で比較用）
 // 終了コード: 0 成功、2 使い方・入出力・読み取りの誤り、3 値が変わるため変換しなかった
 // メッセージ: 既定は英語。SPLOG_LANG=ja か日本語のロケールで日本語になる。
@@ -48,6 +48,7 @@
 #include "splog.hpp"
 #include "splog_io.hpp"
 #include "splog_platform.hpp"
+#include "splog_sign.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -68,8 +69,12 @@ static void usage() {
                "       [--column NAME|N] [--time-column NAME|N] [--time-unit s|ms|us|ns] [--no-time] [--delimiter ,|tab|;]\n"
                "       [--header|--no-header] [--decimal auto|float] [--allow-missing] [--allow-lossy]\n"
                "       [--start ISO8601] [--period 300s|5min|360Hz] [--unit U] [--name NAME]\n"
-               "       [--k K] [--adaptive] [--level L] [--version 1|2|3|4] [--detector 1|2] [--quiet]\n"
-               "       [--keep-time] [--seal]   (format v5: store every point's time and the order witness / seal the file)\n"
+               "       [--k K] [--adaptive] [--level L] [--version 1-6] [--detector 1|2] [--quiet]\n"
+               "       [--keep-time] [--seal] [--key KEY] [--sign] [--series ID --state FILE]\n"
+               "         (format v6, the default: SHA-256 block chain and the sealer's public key always; every point's time and the\n"
+               "          order witness / seal / Ed25519 signature with the sealer key / series number from the sealer's state file.\n"
+               "          Without --key the default sealer key is used (made on first use; SPLOG_KEY overrides its path).\n"
+               "          --version 4 writes the old v4 format, --version 5 the old v5 format; they have no sealer identity)\n"
                "%s", TR("exit: 0 ok, 2 usage/IO/parse error, 3 refused because values would change (use --allow-lossy)\n",
                        "終了コード: 0 成功、2 使い方・入出力・読み取りの誤り、3 値が変わるため変換しなかった（--allow-lossy で許可）\n"));
 }
@@ -90,8 +95,56 @@ struct Args {
   std::string start, period, unit, name;
   int header = -1;   // -1 auto, 0 none, 1 present
   bool no_time = false, allow_missing = false, allow_lossy = false, quiet = false, keep_time = false, seal = false;
+  bool chain = false, sign = false;           // format v6 (--chain is accepted; every v6 file has the chain)
+  int version = 6;                            // --version (default 6)
+  bool version_given = false;
+  std::string key, series, state;             // format v6: --key KEY, --series ID, --state FILE
   EncConfig cfg;
 };
+
+// ------------------------------------------------------------------ series state file (format v6)
+// Text: "splog-series-state 1", "series=ID", "last=N". Missing file = no number used yet.
+static bool read_state(const std::string& path, const std::string& id, uint64_t& last, std::string& err) {
+  last = 0;
+  if (!splog_platform::u8exists(path)) return true;
+  FILE* f = splog_platform::u8fopen(path, "rb");
+  if (!f) { err = "cannot open"; return false; }
+  char buf[1024];
+  const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+  std::fclose(f);
+  buf[n] = 0;
+  std::string s(buf, n), got_id;
+  bool tag = false, have_last = false;
+  size_t p = 0;
+  while (p < s.size()) {
+    size_t e = s.find('\n', p);
+    if (e == std::string::npos) e = s.size();
+    std::string l = s.substr(p, e - p);
+    while (!l.empty() && l.back() == '\r') l.pop_back();
+    if (l == "splog-series-state 1") tag = true;
+    else if (l.compare(0, 7, "series=") == 0) got_id = l.substr(7);
+    else if (l.compare(0, 5, "last=") == 0) {
+      char* q; const unsigned long long v = std::strtoull(l.c_str() + 5, &q, 10);
+      if (*q || l.size() == 5) { err = "bad last= line"; return false; }
+      last = v; have_last = true;
+    }
+    p = e + 1;
+  }
+  if (!tag || !have_last) { err = "not a splog series state file"; return false; }
+  if (got_id != id) { err = "it belongs to series \"" + got_id + "\""; return false; }
+  return true;
+}
+static bool write_state(const std::string& path, const std::string& id, uint64_t last) {
+  char b[64]; std::snprintf(b, sizeof b, "%llu", static_cast<unsigned long long>(last));
+  const std::string s = std::string("splog-series-state 1\nseries=") + id + "\nlast=" + b + "\n";
+  const std::string tmp = path + ".tmp";
+  FILE* f = splog_platform::u8fopen(tmp, "wb");
+  if (!f) return false;
+  bool ok = std::fwrite(s.data(), 1, s.size(), f) == s.size();
+  ok = std::fclose(f) == 0 && ok;
+  if (!ok || !splog_platform::u8replace(tmp, path)) { splog_platform::u8remove(tmp); return false; }
+  return true;
+}
 
 // ------------------------------------------------------------------ reading input
 static FILE* open_in(const std::string& p) {
@@ -518,19 +571,41 @@ int main(int argc0, char** argv0) {
       if (v != "1" && v != "2") die("%s", TR("--detector must be 1 or 2", "--detector は 1 か 2 です"));
       A.cfg.sep.det_ver = v[0] - '0';
     }
-    else if (a == "--version") A.cfg.version = std::atoi(val().c_str());
+    else if (a == "--version") { A.version = std::atoi(val().c_str()); A.version_given = true; }
     else if (a == "--level") A.cfg.level = std::atoi(val().c_str());
     else if (a == "--quiet") A.quiet = true;
     else if (a == "--keep-time") A.keep_time = true;
     else if (a == "--seal") A.seal = true;
+    else if (a == "--chain") A.chain = true;
+    else if (a == "--sign") A.sign = true;
+    else if (a == "--key") A.key = val();
+    else if (a == "--series") A.series = val();
+    else if (a == "--state") A.state = val();
     else if (a.size() > 1 && a[0] == '-' && a[1] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     else pos.push_back(a);
   }
   if (pos.size() != 2) { usage(); return 2; }
   A.in = pos[0]; A.out = pos[1];
-  if (A.cfg.version < 1 || A.cfg.version > 4) die("%s", TR("--version must be 1 to 4", "--version は 1〜4 です"));
-  if (A.cfg.version == 1) A.cfg.checksum = false;
-  if ((A.keep_time || A.seal) && A.cfg.version != 4) die("%s", TR("--keep-time / --seal write format v5; do not combine them with --version", "--keep-time / --seal は形式 v5 で書きます。--version と一緒には使えません"));
+  if (A.version < 1 || A.version > 6) die("%s", TR("--version must be 1 to 6", "--version は 1〜6 です"));
+  // version 6 (default): hash chain and sealer identity always; 1-5: old formats, written only when asked for
+  A.cfg.version = A.version >= 6 ? 4 : A.version;
+  if (A.version == 1) A.cfg.checksum = false;
+  const bool v6opt = A.chain || A.sign || !A.key.empty() || !A.series.empty();
+  if (A.sign) A.seal = true;   // a signature lives in the seal
+  if (A.version == 5) {
+    if (!(A.keep_time || A.seal) || v6opt) die("%s", TR("--version 5 (the old format, for compatibility) needs --keep-time or --seal, without --chain / --key / --sign / --series",
+                                                         "--version 5（互換用の旧形式）は --keep-time か --seal と使い、--chain / --key / --sign / --series とは使えません"));
+  } else if (A.version < 5 && (A.keep_time || A.seal || v6opt)) {
+    die("%s", TR("--keep-time / --seal / --chain / --key / --sign / --series need format v6; do not combine them with --version 1-4",
+                 "--keep-time / --seal / --chain / --key / --sign / --series は形式 v6 で使います。--version 1〜4 とは使えません"));
+  }
+  if (!A.state.empty() && A.series.empty()) die("%s", TR("--state needs --series", "--state には --series が必要です"));
+  if (!A.series.empty()) {
+    if (A.series.size() > 63) die("%s", TR("--series is limited to 63 bytes", "--series は 63 バイトまでです"));
+    for (unsigned char c : A.series) if (c < 0x20 || c == 0x7F) die("%s", TR("--series must not contain control characters", "--series に制御文字は使えません"));
+    if (A.state.empty()) die("%s", TR("--series needs --state FILE (the sealer's counter: the last number used in this series)",
+                                      "--series には --state FILE が必要です（シーラー側の連番カウンタ。この系列で最後に使った番号を記録します）"));
+  }
   if (A.decimal != "auto" && A.decimal != "float") die("%s", TR("--decimal must be auto or float", "--decimal は auto か float です"));
   if (A.format.empty()) {
     std::string lo = A.in;
@@ -645,6 +720,44 @@ int main(int argc0, char** argv0) {
     S.backward = OS.backward; S.max_back_ns = OS.max_back_ns; S.t_min = OS.t_min; S.t_max = OS.t_max;
   }
 
+  // ---- format v6: chain, signature, series number
+  static splog_sign::SigningKey key;
+  std::string key_path;
+  bool key_created = false;
+  if (A.version >= 6) {
+    A.cfg.chain = true;
+    std::string err;
+    key_path = A.key.empty() ? splog_sign::default_key_path() : A.key;
+    if (key_path.empty()) die("%s", TR("cannot find a folder for the default sealer key; give one with --key FILE (made by splog keygen) or set SPLOG_KEY",
+                                       "既定のシーラー鍵を置くフォルダが見つかりません。--key FILE（splog keygen で作成）か環境変数 SPLOG_KEY で指定してください"));
+    if (A.key.empty() && !splog_platform::u8exists(key_path)) {   // first use: make the default key (like an SSH host key)
+      if (!splog_sign::create_key_pair(key_path, err)) die(TR("cannot create the default sealer key %s: %s", "既定のシーラー鍵 %s を作れません: %s"), key_path.c_str(), err.c_str());
+      key_created = true;
+    }
+    if (!key.load(key_path, err)) die(TR("cannot use the sealer key %s: %s", "シーラー鍵 %s を使えません: %s"), key_path.c_str(), err.c_str());
+    A.cfg.identity = true;
+    std::memcpy(A.cfg.sealer_pk, key.pk, 32);
+    if (A.sign) { A.cfg.sign = splog_sign::SigningKey::sign_cb; A.cfg.sign_user = &key; }
+    if (key_created)
+      std::fprintf(stderr, TR("note: created the default sealer key %s (fingerprint %s). Every file you encode names this key; keep the .key file private and back it up.\n",
+                              "注意: 既定のシーラー鍵 %s を作りました（指紋 %s）。encode したファイルにはこの鍵が名乗りとして入ります。.key は他人に渡さず、控えを取ってください。\n"),
+                   key_path.c_str(), splog_sign::hex(key.fp, 32).c_str());
+  }
+  uint64_t series_last = 0;
+  if (!A.series.empty()) {
+    std::string err;
+    if (!read_state(A.state, A.series, series_last, err)) die(TR("cannot use the series state file %s: %s", "連番の状態ファイル %s を使えません: %s"), A.state.c_str(), err.c_str());
+    A.cfg.series = true; A.cfg.seq = series_last + 1;
+    std::snprintf(A.cfg.series_id, sizeof A.cfg.series_id, "%s", A.series.c_str());
+  }
+  // the state file moves on only once the file is complete (a failed write uses no number)
+  auto commit_series = [&]() {
+    if (A.series.empty()) return;
+    if (!write_state(A.state, A.series, A.cfg.seq))
+      die(TR("cannot update the series state file %s (number %llu was not recorded)", "連番の状態ファイル %s を更新できません（番号 %llu を記録できませんでした）"),
+          A.state.c_str(), static_cast<unsigned long long>(A.cfg.seq));
+  };
+
   // ---- write (to a temporary file, then rename)
   FileOut fo{nullptr};
   std::string tmp;
@@ -698,13 +811,24 @@ int main(int argc0, char** argv0) {
   bool ok = enc.finish();
   if (direct) {
     if (!(std::fclose(fo.f) == 0 && ok)) die(TR("write failed: %s", "書き出しに失敗しました: %s"), A.out.c_str());
+    commit_series();
   } else if (fo.f != stdout) {
     ok = std::fclose(fo.f) == 0 && ok;
     if (!ok) { splog_platform::u8remove(tmp); die(TR("write failed: %s", "書き出しに失敗しました: %s"), A.out.c_str()); }
-    if (!splog_platform::u8replace(tmp, A.out)) { splog_platform::u8remove(tmp); die(TR("cannot rename %s -> %s", "名前を変えられません: %s → %s"), tmp.c_str(), A.out.c_str()); }
+    if (!A.series.empty() && !write_state(A.state, A.series, A.cfg.seq)) {
+      splog_platform::u8remove(tmp);
+      die(TR("cannot update the series state file %s; nothing was written", "連番の状態ファイル %s を更新できません。何も書いていません"), A.state.c_str());
+    }
+    if (!splog_platform::u8replace(tmp, A.out)) {
+      splog_platform::u8remove(tmp);
+      if (!A.series.empty()) die(TR("cannot rename %s -> %s (series number %llu is now used: it will show as missing)", "名前を変えられません: %s → %s（連番 %llu は使用済みになり、欠番として残ります）"),
+                                 tmp.c_str(), A.out.c_str(), static_cast<unsigned long long>(A.cfg.seq));
+      die(TR("cannot rename %s -> %s", "名前を変えられません: %s → %s"), tmp.c_str(), A.out.c_str());
+    }
   } else {
     std::fflush(stdout);
     if (!ok) die("%s", TR("write failed", "書き出しに失敗しました"));
+    commit_series();
   }
   // ---- report (to stderr if the output is stdout)
   if (A.quiet) return 0;
@@ -724,14 +848,20 @@ int main(int argc0, char** argv0) {
     std::fprintf(rep, "\n");
   }
   if (with_times) {
-    std::fprintf(rep, TR("  time stream: every point's time is stored (format v5); order outliers %zu (jumped ahead %" PRIu64 ", late %" PRIu64 ", largest lateness %.6g s), backward steps %" PRIu64 "\n",
-                         "  時刻列: 全点の時刻を保存（形式 v5）。順序の外れ %zu（先走り %" PRIu64 "、遅れ %" PRIu64 "、最大の遅れ %.6g 秒）、時刻が戻った箇所 %" PRIu64 "\n"),
-                 OS.outliers.size(), OS.k_early, static_cast<uint64_t>(OS.outliers.size()) - OS.k_early, double(OS.max_late_ns) / 1e9, OS.backward);
+    std::fprintf(rep, TR("  time stream: every point's time is stored (format v%d); order outliers %zu (jumped ahead %" PRIu64 ", late %" PRIu64 ", largest lateness %.6g s), backward steps %" PRIu64 "\n",
+                         "  時刻列: 全点の時刻を保存（形式 v%d）。順序の外れ %zu（先走り %" PRIu64 "、遅れ %" PRIu64 "、最大の遅れ %.6g 秒）、時刻が戻った箇所 %" PRIu64 "\n"),
+                 enc.version(), OS.outliers.size(), OS.k_early, static_cast<uint64_t>(OS.outliers.size()) - OS.k_early, double(OS.max_late_ns) / 1e9, OS.backward);
   }
-  if (A.seal && enc.file_sha_ready()) {
-    std::fprintf(rep, TR("  sealed. file SHA-256 %s\n        Keep this value somewhere else (signature, timestamp service, ticket, Git); \"splog verify --expect\" checks the file against it.\n",
-                         "  封印しました。ファイルの SHA-256 %s\n        この値を別の場所（署名・タイムスタンプ・チケット・Git など）に残してください。\"splog verify --expect\" で照合できます。\n"),
-                 enc.file_sha_hex().c_str());
+  // Addendum 3 (R1/R3): the encode report stays as it was. Nothing about the chain or the key is printed
+  // (the default key's fingerprint is printed once, when it is made); only what was asked for explicitly
+  // (--series, --seal/--sign) is reported, as the version 5 seal was.
+  if (enc.version() >= 6 && !A.series.empty())
+    std::fprintf(rep, TR("  series %s, number %llu (state file %s)\n", "  系列 %s、連番 %llu（状態ファイル %s）\n"), A.series.c_str(), static_cast<unsigned long long>(A.cfg.seq), A.state.c_str());
+  if ((A.seal || A.sign) && enc.file_sha_ready()) {
+    std::fprintf(rep, A.sign ? TR("  sealed and signed (Ed25519). file SHA-256 %s\n", "  封印し、Ed25519 で署名しました。ファイルの SHA-256 %s\n")
+                             : TR("  sealed. file SHA-256 %s\n", "  封印しました。ファイルの SHA-256 %s\n"), enc.file_sha_hex().c_str());
+    std::fprintf(rep, "%s", TR("        Keep this value somewhere else (signature, timestamp service, ticket, Git); \"splog verify --expect\" checks the file against it.\n",
+                               "        この値を別の場所（署名・タイムスタンプ・チケット・Git など）に残してください。\"splog verify --expect\" で照合できます。\n"));
   }
   if (T.ok && T.irregular && !with_times) {
     std::fprintf(rep, TR("  note: %" PRIu32 " intervals differ from the period by 1%% or more (first just before index %" PRIu64 ", interval %+.6g s%s).\n",

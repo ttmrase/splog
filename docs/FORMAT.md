@@ -1,9 +1,13 @@
-# splog file format (version 4, and version 5)
+# splog file format (versions 4, 5 and 6)
 
 All integers are little-endian. CRCs are CRC32C (Castagnoli). Versions 1–3 remain
 readable; version 4 differs from version 3 only in the file header. Version 5 is
-version 4 plus extension records (every point's time, an order witness and a seal);
-the encoder writes it only with `--keep-time` or `--seal`. See the end of this page.
+version 4 plus extension records (every point's time, an order witness and a seal).
+Version 6 adds a SHA-256 hash chain over the blocks, the sealer's identity (an Ed25519
+public key) in the file header, seal version 2, an optional Ed25519 signature and a
+series number for acquisition-side sealing. Since splog 0.4 the encoder writes version 6
+by default; `--version 4` and `--version 5` still write the old formats, byte for byte as
+before. Every version can be read. See [Version history](#version-history) at the end.
 
 ```
 file    = file_header  block*  trailer
@@ -179,7 +183,7 @@ Comes just before the trailer.
 | 64 | 8 | largest time (ns) |
 | 72 | 32 | SHA-256 of every file byte before the seal record |
 
-**What a seal does and does not prove.** It shows that the file is self-consistent:
+**What a seal does and does not prove** (version 5; for version 6 see the trust boundary below). It shows that the file is self-consistent:
 nothing before the seal changed after the seal was written, and the recorded order
 statistics match the data. Whoever writes a file can always write a new,
 self-consistent file, so a seal alone does not prove that a file was not replaced. To
@@ -187,3 +191,245 @@ detect that, keep the file's SHA-256 (printed by `encode --seal` and by `verify`
 somewhere the writer cannot change: a signature, a timestamp service (RFC 3161), a
 ticket or a Git commit. Then `splog verify --expect <sha256>` compares. A seal says
 nothing about whether the clock that produced the times was right.
+
+
+## Version 6: hash chain, sealer identity, seal version 2, signature, series number
+
+Version 6 turns the seal into evidence of tampering after acquisition: a program next to
+the instrument (the *sealer*) encodes the instrument's output as soon as it arrives,
+chains it, names itself with its public key, seals it (and optionally signs it), and
+gives each file of a series the next number.
+
+```
+file    = file_header_v6  (time_record block)*  [seal_record]  trailer_v6
+```
+
+### Trust boundary
+
+What a version 6 file can prove:
+
+- Since it was sealed, the data, the anomaly index and the time information have not
+  changed by a single bit.
+- How the time order is broken: how many points, and how late (order witness, as in
+  version 5).
+- Which key sealed it (the sealer identity), and with a signature: that the holder of
+  that key sealed it.
+- With an external anchor: that a file with this content existed at the time it was
+  anchored.
+
+What it cannot prove:
+
+- That the instrument really produced these values (as long as sealing happens outside
+  the instrument).
+- That the clock was right.
+- That no experiment went unsealed. The series number only leaves a gap ("missing
+  number") for a sealed file that is not handed in.
+- The identity shows who sealed the file; it does not guarantee that the data are right.
+  (The wording of the specification: 「識別子は封印者の帰属を示すものであって、データの内容の正しさを保証しない。」)
+
+Distributing, protecting and revoking keys, binding a key to an organisation and keeping
+the clock right are the operator's responsibility; splog has no mechanism for them.
+
+### Everyday use stays quiet
+
+The proof is recorded in every file, but it is shown only by `splog verify` (and
+`verify --dir`). `encode`, `decode`, `summary` and `zoom` take the same arguments and
+print the same things as for older formats; the only addition is the `sealer` field
+(identity, fingerprint, signature state) at the end of the summary JSON and in `info`.
+Notes such as "unsigned", "self-declared key" or "nonconforming" appear only in
+`verify`. The default key is made silently on first use, and its fingerprint is printed
+that one time. Nothing needs an account, a network or an outside service.
+
+### Sealer identity
+
+Every conforming version 6 file carries the sealer's Ed25519 public key and its
+SHA-256 fingerprint in the file header. A seal without an identity is not a valid
+seal. The identity is part of the file header, so it is covered by the hash chain
+(H₋₁) and cannot be swapped afterwards without breaking the chain. A signature, when
+present, is made with the same key: signing is optional, the identity is not, so even an
+unsigned file still says who sealed it.
+
+The purpose is attribution and accountability, not a guarantee that the content is
+right. A vendor that builds splog into its own acquisition system as the sealer attaches
+that system's public key to every file, and the files keep naming it. A fork that
+replaces the key is told apart as a different sealer (the same structure as APK
+signing). The link between a key and an organisation starts from what the organisation
+declares (as with SSH host keys): publish the fingerprint where readers can find it.
+
+### Third-party verification
+
+The scheme assumes that at least one verifier is independent of whoever submits a file.
+If the submitter and the verifier collude and both use forks that drop the rules, a
+check between those two will pass. This is a limit of any attestation scheme, not a flaw
+of this one. The defence is that anyone can verify again later:
+
+1. The reference verifier (`splog verify`) is free, runs on its own and checks a file
+   completely from the file alone, without the sealer's help and without a network.
+2. An anchor record (below) is enough to re-check a file later with the reference
+   verifier.
+3. The reference verifier reads older files and files without an identity, checks
+   everything they contain, and always reports them as **nonconforming**; it never
+   treats them as conforming without saying so.
+
+### Conformance and the name "splog compatible"
+
+A file conforms when it is version 6 with the hash chain and a sealer identity, and
+`splog verify` finds no problem. Versions 1–5 and version 6 files without an identity
+are read and checked, and the verdict is `nonconforming`. An implementation may call
+itself "splog compatible" only if the files it seals carry a sealer identity and pass
+the reference verifier. The code licence (MIT) does not change; this rule is about the
+name and about what the reference verifier reports.
+
+### File header (512 bytes)
+
+Bytes 0–255 are the version 4 header with version = 6 (its CRC at 252 still covers
+bytes 0–251). Byte 41 = flags: bit0 time records present, bit1 sealed (as in version 5).
+Bytes 256–511 are new:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 256 | 1 | chain method: 1 = SHA-256 block chain (below) |
+| 257 | 1 | signature: 0 = none, 1 = Ed25519 (with the sealer key) |
+| 258 | 1 | flags: bit0 series number present |
+| 259 | 1 | sealer identity: 1 = Ed25519 public key (0 = absent: nonconforming) |
+| 260 | 4 | reserved (0) |
+| 264 | 8 | series number (u64, 1 for the first file of a series; 0 without a series) |
+| 272 | 32 | sealer public key fingerprint: SHA-256 of the 32 bytes at 368 |
+| 304 | 64 | series ID, UTF-8, NUL-terminated (up to 63 bytes; empty without a series) |
+| 368 | 32 | sealer public key (Ed25519, RFC 8032) |
+| 400 | 108 | reserved (0) |
+| 508 | 4 | CRC32C of bytes 256–507 |
+
+A signed file is always sealed and always has an identity. A reader reports a
+fingerprint that does not match the public key as a problem.
+
+### Block header (72 bytes)
+
+Bytes 0–59 are the version 3/4 block header. Then:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 60 | 8 | link: the first 8 bytes of H of the previous block (of H₋₁ for block 0, see below) |
+| 68 | 4 | CRC32C of bytes 0–67 (crcH) |
+
+### Hash chain
+
+```
+H₋₁ = SHA-256(file header, 512 bytes)
+Hᵢ  = SHA-256(Hᵢ₋₁ ‖ bytes of block i ‖ crcHᵢ)
+```
+
+The bytes of block i are its time record (extension header and payload, if the file has
+time records), its 72-byte block header and payloads A and B, in file order. crcHᵢ is
+the block header's CRC (4 bytes, little-endian). The last H (the chain head) goes into
+the trailer and the seal. The seal record and the trailer are not part of any block.
+
+Every block header carries the first 8 bytes of the H of the block before it, so a
+reader finds the first block whose bytes no longer match: if the recomputed Hᵢ differs
+from the link in block
+i+1 (or from the trailer for the last block), block i was changed; if block 0's link
+differs from H₋₁, the file header (for example the identity or the series number) was
+changed. This detects changed, missing and reordered blocks without a seal, and the
+encoder computes it while it writes each block (no second pass, no allocation). A chain
+alone does not stop someone from rebuilding the whole chain; the seal, a signature or an
+external anchor does.
+
+The link is shortened to 8 bytes to keep the cost at 8 bytes per block: it only says
+*where* the bytes changed. Whether anything changed is decided by the full 32-byte chain
+head in the trailer and the seal, which every changed bit alters.
+
+### Trailer (56 bytes)
+
+`"SPLE"`, block count (u32), total points (u64), chained CRC of every block header's CRC
+(u32), chain head (32 bytes), CRC32C of the first 52 bytes.
+
+### Seal version 2 (type 2, 216-byte payload)
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 1 | seal version = 2 |
+| 1 | 1 | flags: bit0 time records, bit1 order witness, bit2 signed |
+| 2 | 6 | reserved |
+| 8 | 64 | order statistics: total points, outliers, jumped ahead, largest lateness, backward steps, largest backward step, smallest time, largest time (as in seal version 1, offsets 8–71) |
+| 72 | 32 | chain head |
+| 104 | 8 | file length in bytes (the whole file, seal record and trailer included) |
+| 112 | 4 | block count |
+| 116 | 4 | reserved |
+| 120 | 32 | seal hash: SHA-256 of bytes 0–119 |
+| 152 | 64 | Ed25519 signature of the 32-byte seal hash with the sealer key (0 if unsigned) |
+
+The chain head covers the file header (so also the identity, the series number and the
+settings), every time record and every block; the seal hash covers the chain head, the
+order statistics, the file length and the block count. Version 5 files keep seal
+version 1 and are read as before.
+
+### Verifying (`splog verify`)
+
+The JSON keeps the version 5 fields and adds: `chain` (`ok`, `broken` with
+`first_bad_block` or `file_header_changed`, `incomplete`, or `absent` before version 6),
+`sealer` (`identity` present/absent, `public_key`, `public_key_fingerprint`,
+`fingerprint_ok`, `signature`), `signature` (`unsigned`, `ok`, `mismatch`, or
+`not_checked` when no `--verify-key` was given; `valid_for_embedded_key` tells whether it
+matches the key in the file), `seal` (version 2 checks), `conformance`, `unverified`
+and, with `--dir`, `series`. The verdict is `failed` (any problem), `nonconforming`
+(no problem, but no chain or no identity), `partial` (no problem, but something could
+not be checked, such as a signature without `--verify-key`) or `ok`, with exit codes 1,
+5, 4 and 0. Only `ok` means that everything the file claims was checked.
+
+### Series number
+
+`splog encode --series ID --state FILE` reads the last number of series ID from the
+state file, writes the next one into the header and updates the state file only after
+the file was written completely. The state file is text: `splog-series-state 1`,
+`series=ID`, `last=N`. `splog verify --dir DIR` reads every splog file in a folder,
+groups them by series ID and reports every number from 1 to the highest one that is
+missing, every number used twice, and series sealed with more than one key. A missing
+number at the end of a series (the newest file removed) cannot be seen from the files
+alone; compare the highest number with the state file or with an anchor record.
+
+### External anchor
+
+`splog anchor FILE` checks the file and prints one JSON line with the file's SHA-256,
+the seal hash, the chain head, the series and the sealer fingerprint. Keep it where the
+writer cannot change it: an RFC 3161 timestamp authority, OpenTimestamps, an
+institutional repository, or a paper lab notebook. splog has no anchoring service of its
+own. `splog verify --expect SHA256` or `--anchor RECORD` compares a file with it later;
+a file rebuilt and sealed again is self-consistent but fails this comparison.
+
+### Keys
+
+Key files are text: a first line `splog-ed25519-secret-key 1` or
+`splog-ed25519-public-key 1`, then 64 hex digits (the 32-byte Ed25519 seed or public
+key). Ed25519 is Monocypher's (RFC 8032, SHA-512).
+
+- `splog keygen NAME` writes NAME.key (secret) and NAME.pub. It never overwrites a file
+  and never prints the secret.
+- `splog encode --key NAME.key` seals with that key; `--sign` also signs with it.
+- Without `--key`, the encoder uses the default sealer key: `$SPLOG_KEY` if set, else
+  `%APPDATA%\splog\sealer.key` on Windows and `$XDG_CONFIG_HOME/splog/sealer.key` or
+  `~/.config/splog/sealer.key` elsewhere. On first use it creates the key (and
+  sealer.pub next to it) and prints the fingerprint once, like an SSH host key.
+- The secret key is created with permission 0600 (owner only) on Linux and macOS, in a
+  folder created with 0700. On Windows it gets the permissions of its folder (the
+  per-user `%APPDATA%` is readable only by that user by default). Back it up; anyone who
+  holds it can seal and sign as you.
+- **For instruments, prepare the key explicitly**: create it with `splog keygen` on the
+  acquisition PC, keep the .key file in a folder only the sealer's account can read,
+  publish the fingerprint (lab wiki, SOP, instrument log book), and run the sealer with
+  `--key`. On shared machines and in containers the default key can be shared by
+  several people or vanish with the container, so it is meant for personal use and for
+  trying splog out.
+
+## Version history
+
+| Version | splog | Changes |
+|---:|---|---|
+| 1 | 0.1 (development) | blocks without checksums |
+| 2 | 0.1 (development) | CRC32C for headers and payloads, trailer |
+| 3 | 0.1 (development) | encoder settings in the file header, block statistics |
+| 4 | 0.1.0 | series information (types, decimals, time axis, unit, name) |
+| 5 | 0.3.1 | time records, order witness, seal version 1 (`--keep-time`, `--seal`) |
+| 6 | 0.5.0 | default format. SHA-256 block chain with 8-byte per-block links; 512-byte header with the sealer identity (Ed25519 public key + fingerprint), series number; 72-byte block header; 56-byte trailer; seal version 2; Ed25519 signature with the sealer key |
+
+This page is the specification. A change to the format changes this page and the
+version number first; the implementation follows.

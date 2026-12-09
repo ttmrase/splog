@@ -21,6 +21,7 @@
 #include "splog.hpp"
 #include "splog_io.hpp"
 #include "splog_platform.hpp"
+#include "splog_sign.hpp"
 
 #include <cinttypes>
 #include <cstdio>
@@ -28,7 +29,7 @@
 #include <string>
 
 #ifndef SPLOG_VERSION
-#define SPLOG_VERSION "0.4.0"
+#define SPLOG_VERSION "0.5.0"
 #endif
 
 int splog_enc_main(int argc, char** argv);
@@ -41,12 +42,16 @@ static void help() {
       "usage:\n"
       "  splog encode  <in|-> <out|->  [--format raw|csv] [--type i32|f32|i16|u16|f64] [--column C] [--time-column C]\n"
       "                                [--period 300s|360Hz] [--start ISO8601] [--unit U] [--name N] [--allow-lossy] ...\n"
-      "                                [--keep-time] [--seal]   (format v5: every point's time, order witness, SHA-256 seal)\n"
+      "                                [--keep-time] [--seal] [--key KEY.key] [--sign] [--series ID --state FILE] [--version 4]\n"
+      "                                (format v6 by default: SHA-256 block chain and the sealer key; --version 4 writes the old format)\n"
       "  splog summary <file>          [--top-events N] [--all-blocks] [--merge-gap n] ...\n"
       "  splog compare <a> <b>         [--strict] ...\n"
       "  splog zoom    <file>          (--start i --count n | --center i --window w) [--json|--csv]\n"
       "  splog decode  <file>          [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
-      "  splog verify  <file>          [--expect SHA256] [--tolerance 500ms] [--list N]\n"
+      "  splog verify  <file>          [--expect SHA256] [--anchor RECORD] [--verify-key KEY.pub] [--tolerance 500ms] [--list N]\n"
+      "  splog verify  --dir <folder>  [--verify-key KEY.pub]   (every splog file; missing / repeated series numbers)\n"
+      "  splog anchor  <file>          one JSON line (file SHA-256 + seal hash) to keep outside: timestamp authority, repository, notebook\n"
+      "  splog keygen  <name>          Ed25519 key pair: name.key (secret, never shown) and name.pub\n"
       "  splog info    <file>\n"
       "  splog version\n"
       "\n"
@@ -64,7 +69,7 @@ static void help() {
 static int info(const std::string& path) {
   FILE* f = splog_platform::u8fopen(path, "rb");
   if (!f) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), path.c_str()); return 2; }
-  uint8_t h[splog::kFileHeaderV4] = {};
+  uint8_t h[splog::kFileHeaderMax] = {};
   size_t got = std::fread(h, 1, sizeof h, f);
   std::fseek(f, 0, SEEK_END);
   long long size = std::ftell(f);
@@ -110,6 +115,24 @@ static int info(const std::string& path) {
     std::snprintf(b, sizeof b, ",\"time_stream\":%s,\"sealed\":%s", fi.has_time_records() ? "true" : "false", fi.sealed() ? "true" : "false");
     o += b;
   }
+  o += ",\"sealer\":{\"identity\":";
+  o += fi.has_identity() ? "\"present\",\"public_key\":\"" + splog::Sha256::hex(fi.sealer_pk) + "\",\"public_key_fingerprint\":\"" + splog::Sha256::hex(fi.key_fp) + "\""
+                         : std::string("\"absent\",\"public_key_fingerprint\":null");
+  o += ",\"signature\":"; o += fi.is_signed() ? "\"not_checked\"" : "\"unsigned\"";
+  o += "}";
+  if (fi.version >= 6) {
+    o += ",\"chain\":\"sha256\",\"signed\":"; o += fi.is_signed() ? "true" : "false";
+    if (fi.has_series) {
+      o += ",\"series_id\":\"";
+      for (const char* p = fi.series_id; *p; ++p) {
+        if (*p == '"' || *p == '\\') { o += '\\'; o += *p; }
+        else if (static_cast<unsigned char>(*p) < 0x20) { std::snprintf(b, sizeof b, "\\u%04x", *p); o += b; }
+        else o += *p;
+      }
+      std::snprintf(b, sizeof b, "\",\"series_number\":%" PRIu64, fi.seq);
+      o += b;
+    }
+  }
   o += ",\"note\":\"header only; run 'splog summary' to read and verify the data\"}\n";
   std::fwrite(o.data(), 1, o.size(), stdout);
   return 0;
@@ -125,9 +148,13 @@ int main(int argc0, char** argv0) {
   if (argc < 2) { help(); return 2; }
   const std::string cmd = argv[1];
   if (cmd == "encode") return splog_enc_main(argc - 1, argv + 1);
-  if (cmd == "summary" || cmd == "compare" || cmd == "zoom" || cmd == "decode" || cmd == "verify") return splog_cli_main(argc, argv);
+  if (cmd == "summary" || cmd == "compare" || cmd == "zoom" || cmd == "decode" || cmd == "verify" || cmd == "anchor") return splog_cli_main(argc, argv);
+  if (cmd == "keygen") {
+    if (argc != 3) { std::fprintf(stderr, "%s", TR("usage: splog keygen <name>   (writes name.key and name.pub)\n", "使い方: splog keygen <名前>   （名前.key と 名前.pub を書きます）\n")); return 2; }
+    return splog_sign::keygen(argv[2]);
+  }
   if (cmd == "info" && argc == 3) return info(argv[2]);
-  if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (format v%d; v%d with --keep-time/--seal; zstd %s)\n", SPLOG_VERSION, splog::kVersion, splog::kVersionMax, ZSTD_versionString()); return 0; }
+  if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (writes format v%d by default, reads v1-v%d; zstd %s)\n", SPLOG_VERSION, splog::kVersionMax, splog::kVersionMax, ZSTD_versionString()); return 0; }
   if (cmd == "help" || cmd == "--help" || cmd == "-h") { help(); return 0; }
   std::fprintf(stderr, TR("unknown command: %s\n\n", "知らないコマンドです: %s\n\n"), cmd.c_str());
   help();
