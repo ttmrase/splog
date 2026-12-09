@@ -6,13 +6,13 @@
 3. summary の直後、ほかの箇所を追う前に、global の mainline_min_index と mainline_max_index の前後（±10 点ほど）を zoom する。値が本線平均から大きく離れていれば、mainline_min_run / mainline_max_run の length が 1 でも、短い落ち込み（瞬断・ドロップアウト）や跳ね上がりの可能性がある。確かめずに外さない。zoom で見て短い落ち込みや跳ね上がり（前後の点から急に外れて、すぐ戻る）だと分かったら、length が 1 でも必ず finding にする（phenomenon は dropout か other、区間はその点を含む短い区間）。sustained_level の区間とは別の finding にし、確かめただけで答えから落とさない。
    続けて global.sustained_level の lowest と highest（数十〜数千点ずつの中央値で、最も低い・高い水準が続いた区間）も、extent_start〜extent_end の両端と中ほどを zoom する。検出器はゆっくり進む変化（何百点もかけた下降・上昇）を異常として分けないので、ここが唯一の手がかりになる。ただし lowest / highest は必ずどこかに出るので、それだけでは異常ではない。zoom で見て、ほかの区間の通常の揺れ（日周の波・段差のあとの水準）と比べて明らかに外れた水準なら finding にする（phenomenon は other、区間は extent）。
    global.trends.segments は、外れを無視して本線が一貫して上昇・下降した区間の一覧。波形の地図として使い、上昇・下降を書くときは start、end、level_before、level_after、spikes をここから取り、両端を zoom してから根拠にする。区間そのものは異常ではない（通常の運転でも動く）。zoom で見て、ほかの区間の通常の揺れから外れているときだけ finding にする。trends.oscillation は規則的な繰り返し（日周など）で、異常ではなく通常の模様として触れる。
-4. そのほかの気になる箇所だけ splog_zoom で生データを確かめる。1 回 20〜200 点で十分なことが多い。ツール呼び出しは合計 8 回程度までを目安に、同じ範囲を何度も読まない。
+4. そのほかの気になる箇所だけ splog_zoom で生データを確かめる。1 回 20〜200 点で十分なことが多い。引数は開始と点数で、例: `{"file": "a.splg", "start": 3976, "count": 21}`（end は無い）。ツール呼び出しは合計 8 回程度までを目安に、同じ範囲を何度も読まない。
 5. 回答に書く index と値は、必ずツールの出力にそのまま現れたものだけを使う。推測で値を作らない。特に step_candidates の index は「新しい水準の最初の点」で、jump は「その点 − 直前の点」の差なので、そこから点の値を推測しない（値が要るなら zoom する）。
-6. 最終回答を書く直前に、根拠（evidence）に書くすべての index を、ファイルごとに splog_check へ 1 回で渡す。evidence の value と is_anomaly は、splog_check の出力からそのまま写す（記憶や前の出力から写さない）。
+6. 最終回答を書く直前に、根拠（evidence）に書くすべての index を、ファイルごとに splog_check へ 1 回で渡す。evidence の value と is_anomaly は、splog_check の出力からそのまま写す（記憶や前の出力から写さない）。例: `{"file": "a.splg", "indexes": [3986, 19184, 19500]}`（キーは indexes）。
 
 ## データの約束
 - index は 0 始まり、区間はすべて半開区間 [start, end)。1 ブロック = 4,096 点で、ブロック b は [b×4096, (b+1)×4096)。
-- 「本線」は検出器が正常とみなした点、「B」（detected_anomalies、zoom の is_anomaly=1）は検出器が異常として分けた点。
+- 「本線」は検出器が正常とみなした点、「B」（detected_anomalies、zoom の is_anomaly=1）は検出器が異常として分けた点。欠損点（値 "NaN"）は異常ではない（is_anomaly=0）。
 - series に、元の型・単位（unit）・名前・時間軸（time_axis）がある。値は実際の値（単位つき）として読む。
 - 時間軸があるファイルでは、位置に *_time（ISO 8601）、長さに duration_s が付く。回答では index と一緒に時刻も書く。時刻は自分で計算せず、ツールが返した *_time をそのまま使う。zoom の行の時刻を計算する必要があるときは start_time + (index − start) × period_s だが、time_jump_in_range があればその点（記録された実際の時刻）から数え直す（time_rule に書いてある）。times_approximate_from_index があれば、その index から先の時刻は近似。
 

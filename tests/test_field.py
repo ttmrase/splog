@@ -175,6 +175,104 @@ for f in ("late_spikes", "noise_gap"):
     tr = trends(f + "8.splg")
     check(tr.get("segments") == [] and tr.get("oscillation") is None, f"{f}: no trend ({tr.get('segments')})")
 
+print("[9] a log that starts with missing values: sigma0 from the first 64 finite points (same decisions as without the gap)")
+import random
+rnd = random.Random(11)
+base = [round(20 + rnd.gauss(0, 0.5), 2) for _ in range(6000)]
+for i in (800, 1700, 2900, 4100, 5300):
+    base[i] = round(base[i] + 12, 2)
+
+
+def write_vals(name, vals):
+    with open(w(name), "w", newline="\n") as f:
+        f.write("t,value\n")
+        for i, v in enumerate(vals):
+            f.write(f"{i},{'' if v is None else f'{v:.2f}'}\n")
+
+
+write_vals("lead_ref.csv", base)
+enc("lead_ref.csv", "lead_ref.splg", "--column", "value", "--decimal", "float")
+ref, _ = flagged("lead_ref.splg")
+ref_s0 = js("summary", w("lead_ref.splg"))["detector"]["sigma0_raw"]
+for lead in (64, 300, 5000):
+    write_vals(f"lead{lead}.csv", [None] * lead + base)
+    enc(f"lead{lead}.csv", f"lead{lead}.splg", "--column", "value", "--allow-missing")
+    got, _ = flagged(f"lead{lead}.splg")
+    s = js("summary", w(f"lead{lead}.splg"))
+    shifted = {i - lead for i in got}
+    print(f"  {lead} leading missing: {len(got)} flagged (no gap: {len(ref)}), sigma0 {s['detector']['sigma0_raw']} (no gap: {ref_s0})")
+    check(shifted == ref, f"lead {lead}: same decisions as without the gap (extra {sorted(shifted - ref)[:8]}, lost {sorted(ref - shifted)[:8]})")
+    check(abs(s["detector"]["sigma0_raw"] - ref_s0) < 1e-6 * max(1.0, ref_s0), f"lead {lead}: header sigma0 from the finite points ({s['detector']['sigma0_raw']} vs {ref_s0})")
+    check(s["detected_anomalies"]["nonfinite"] == lead, f"lead {lead}: nonfinite count")
+# missing values scattered through the first points: the estimate waits for 64 finite points
+sc = list(base)
+for i in range(0, 120, 3):
+    sc[i] = None
+write_vals("lead_scatter.csv", sc)
+enc("lead_scatter.csv", "lead_scatter.splg", "--column", "value", "--allow-missing")
+got, _ = flagged("lead_scatter.splg")
+s0 = js("summary", w("lead_scatter.splg"))["detector"]["sigma0_raw"]
+print(f"  every third of the first 120 missing: {len(got)} flagged, sigma0 {s0}")
+check(got == ref and 0.7 * ref_s0 < s0 < 1.4 * ref_s0, f"scattered: about the same decisions ({sorted(got ^ ref)[:8]}, sigma0 {s0})")
+# more separate gaps than the warm-up holds (16): still lossless and sane
+mg = list(base)
+for i in range(0, 200, 2):
+    mg[i] = None
+write_vals("lead_many.csv", mg)
+enc("lead_many.csv", "lead_many.splg", "--column", "value", "--allow-missing")
+got, _ = flagged("lead_many.splg")
+dv = run("decode", w("lead_many.splg")).stdout.decode().splitlines()
+src = open(w("lead_many.csv")).read().splitlines()
+check(len(dv) == len(src) and all(x.split(",")[-1] == "NaN" if not y.split(",")[-1] else float(x.split(",")[-1]) == float(y.split(",")[-1]) for x, y in zip(dv[1:], src[1:])), f"many gaps: decode returns every value ({len(dv)} lines)")
+check(len(got) < 3 * len(ref) + 5, f"many gaps: no flood of anomalies ({len(got)})")
+
+print("[10] second field report: missing points are not anomalies in zoom, trend pinning, order witness, adaptive note")
+# C: zoom shows missing points with is_anomaly 0 (summary does not count them either)
+z = js("zoom", w("gap.splg"), "--start", 0, "--count", 100000, "--json")
+nan_rows = [r for r in z["rows"] if r[1] == "NaN"]
+check(len(nan_rows) > 0 and all(r[-1] == 0 for r in nan_rows), f"missing points: is_anomaly 0 ({len(nan_rows)} rows)")
+zc = run("zoom", w("gap.splg"), "--start", 0, "--count", 100000, "--csv").stdout.decode().splitlines()
+check(all(l.endswith(",0") for l in zc if ",NaN," in l), "missing points: is_anomaly 0 in CSV too")
+# B: a short dip before the real step must not capture the segment
+rnd = random.Random(5)
+st = [48.2 + rnd.gauss(0, 0.15) if i < 1000 else 47.6 + rnd.gauss(0, 0.15) for i in range(3000)]
+for j in (976, 977, 978):
+    st[j] = 47.45
+write_vals("step_dip.csv", st)
+enc("step_dip.csv", "step_dip.splg", "--column", "value")
+sg = trends("step_dip.splg").get("segments") or []
+print(f"  step with an earlier dip: {[(g['start'], g['end']) for g in sg]}")
+check(len(sg) == 1 and 990 <= sg[0]["start"] <= 1000 and sg[0]["end"] <= 1010, f"step_dip: the segment is at the step ({sg})")
+check(all((g["level_after"] - g["level_before"]) * (1 if g["direction"] == "up" else -1) > 0 for g in sg), "levels agree with the direction")
+# D: three points an hour late in a regular 15-minute log are the late ones, not the correct points before them
+import datetime as dt
+t0 = dt.datetime(2026, 11, 5, 17, 30, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+def write_times(name, times):
+    with open(w(name), "w", newline="\n") as f:
+        f.write("time,value\n")
+        for i, t in enumerate(times):
+            f.write(f"{t.isoformat()},{10 + (i % 7) * 0.1:.2f}\n")
+tl = [t0 + dt.timedelta(minutes=15 * i) for i in range(200)]
+for i in (100, 101, 102):
+    tl[i] -= dt.timedelta(hours=1)
+write_times("late3.csv", tl)
+run("encode", w("late3.csv"), w("late3.splg"), "--keep-time", "--quiet")
+v = js("verify", w("late3.splg"))["order"]
+check(v["outliers"] == 3 and v["late"] == 3 and [x["index"] for x in v["listed"]] == [100, 101, 102], f"late points listed ({v.get('listed')})")
+tj = [t0 + dt.timedelta(minutes=15 * i) for i in range(200)]
+tj[50] += dt.timedelta(hours=3)
+write_times("ahead1.csv", tj)
+run("encode", w("ahead1.csv"), w("ahead1.splg"), "--keep-time", "--quiet")
+v = js("verify", w("ahead1.splg"))["order"]
+check(v["outliers"] == 1 and v["jumped_ahead"] == 1 and v["listed"][0]["index"] == 50, f"jump ahead still found ({v.get('listed')})")
+# A: adaptive files carry a note on their sensitivity
+flat = [round(-38.8 + rnd.gauss(0, 0.25), 2) for _ in range(3000)]
+write_vals("flat.csv", flat)
+enc("flat.csv", "flat_ad.splg", "--column", "value", "--adaptive")
+d = js("summary", w("flat_ad.splg"))["detector"]
+check("1.7x" in d.get("adaptive_note", "") and "without --adaptive" in d["adaptive_note"], f"adaptive note on a flat series ({d.get('adaptive_note')})")
+check("adaptive_note" not in js("summary", w("lead_ref.splg"))["detector"], "no note for the fixed threshold")
+
 print(f"{checks} checks")
 print("result: all passed" if not fails else f"result: {fails} FAILED")
 sys.exit(1 if fails else 0)

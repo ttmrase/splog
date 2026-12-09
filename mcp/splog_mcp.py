@@ -206,13 +206,13 @@ def tool_defs(lang, files_enum=None, allow_write=False):
             "description": T(lang,
                 f"Decodes the raw data of the half-open range [start, start+count) bit-exactly (up to {MAX_ZOOM} points per call, about 2 ms). "
                 "Rows are [index, value, is_anomaly] ([index, value, bits, is_anomaly] for float files; is_anomaly=1 means the detector put the point "
-                "in B). Values are real values (see series.unit). If the range touches a corrupt block, no rows are returned for that part and "
+                "in B; missing points (value \"NaN\") are not anomalies and show 0). Values are real values (see series.unit). If the range touches a corrupt block, no rows are returned for that part and "
                 "corrupt_blocks gives the reason. With a time axis, start_time and the rule for row times are included (files that store every "
                 "point's time return row_times, the exact time of each row). "
                 "Always confirm here the indexes and values your claims rest on. 20-200 points around an index from the summary "
                 "(mainline_min_index etc.) is enough (about 500 tokens per 100 points).",
                 f"生データを半開区間 [start, start+count) だけビット単位で正確に復元して返す（1 回 {MAX_ZOOM} 点まで、約 2 ms）。"
-                "行は [index, value, is_anomaly]（float のファイルは [index, value, bits, is_anomaly]。is_anomaly=1 は検出器が B に入れた点）。値は実際の値（単位は series.unit）。破損ブロックに掛かると、その部分の行は返らず corrupt_blocks に理由が出る。"
+                "行は [index, value, is_anomaly]（float のファイルは [index, value, bits, is_anomaly]。is_anomaly=1 は検出器が B に入れた点。欠損点（値 \"NaN\"）は異常ではないので 0）。値は実際の値（単位は series.unit）。破損ブロックに掛かると、その部分の行は返らず corrupt_blocks に理由が出る。"
                 "時間軸があれば start_time と行の時刻の決まりも返る（全点の時刻を持つファイルは row_times に各行の正確な時刻が入る）。"
                 "主張の根拠となる index と値は必ずここで確かめる。summary の index（mainline_min_index など）を中心に 20〜200 点で十分（100 点で約 500 トークン）。"),
             "inputSchema": {

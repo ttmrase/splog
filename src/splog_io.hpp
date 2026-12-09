@@ -257,6 +257,8 @@ inline int frac_digits_for(double period_s, int64_t start_ns) {
 // patience sorting with predecessor links, O(n log n), O(n) memory). Also classifies each outlier:
 //   late  ... its time is below the running maximum M of the kept points before it (lateness = M - t)
 //   early ... otherwise (it jumped ahead of the points after it, e.g. a clock glitch into the future)
+// When several smallest sets exist, the one keeping the most points on the regular grid is chosen (v0.4), so
+// points that are really late are reported as late rather than the correct points they overlap.
 struct OrderStats {
   std::vector<uint64_t> outliers;        // ascending indices (R)
   uint64_t k_early = 0, backward = 0;
@@ -265,6 +267,55 @@ struct OrderStats {
 inline int64_t sat_diff(int64_t a, int64_t b) {   // a - b for a >= b, saturating at INT64_MAX
   const uint64_t d = static_cast<uint64_t>(a) - static_cast<uint64_t>(b);
   return d > static_cast<uint64_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(d);
+}
+// On-grid score for the tie-break: 1 if t[i] is within half a period of the local grid (the median of t[j] - j*p over
+// the 33 points around i, p = median positive step). Empty if the log has no positive step.
+inline std::vector<uint8_t> grid_scores(const std::vector<int64_t>& t) {
+  const size_t n = t.size();
+  std::vector<int64_t> d;
+  for (size_t i = 1; i < n; ++i) if (t[i] > t[i - 1]) d.push_back(t[i] - t[i - 1]);
+  if (d.empty()) return {};
+  std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+  const double p = double(d[d.size() / 2]);
+  std::vector<uint8_t> sc(n, 0);
+  std::vector<double> w;
+  const size_t hw = 16;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t lo = i > hw ? i - hw : 0, hi = std::min(n, i + hw + 1);
+    w.clear();
+    for (size_t j = lo; j < hi; ++j) w.push_back(double(t[j]) - double(j) * p);
+    std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+    const double anchor = w[w.size() / 2];
+    sc[i] = std::fabs(double(t[i]) - double(i) * p - anchor) <= 0.5 * p ? 1 : 0;
+  }
+  return sc;
+}
+// Among the smallest sets, keep the most on-grid points (a late point is the one off the regular grid, not the
+// correct points it overlaps). Longest non-decreasing subsequence maximising (length, on-grid count), Fenwick tree
+// over time ranks, O(n log n). Returns false (keep untouched) if the scores cannot break any tie.
+inline bool lis_grid(const std::vector<int64_t>& t, const std::vector<uint8_t>& sc, std::vector<uint8_t>& keep) {
+  const size_t n = t.size();
+  std::vector<int64_t> ts(t);
+  std::sort(ts.begin(), ts.end());
+  ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+  const size_t m = ts.size();
+  struct Best { uint64_t len = 0, score = 0; int64_t idx = -1; };
+  auto better = [](const Best& x, const Best& y) { return x.len != y.len ? x.len > y.len : x.score > y.score; };
+  std::vector<Best> fw(m + 1);
+  std::vector<int64_t> pred(n, -1);
+  Best top;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t r = static_cast<size_t>(std::lower_bound(ts.begin(), ts.end(), t[i]) - ts.begin()) + 1;   // 1-based rank
+    Best b;
+    for (size_t j = r; j > 0; j -= j & (~j + 1)) if (better(fw[j], b)) b = fw[j];   // best run ending at time <= t[i]
+    Best me{b.len + 1, b.score + sc[i], static_cast<int64_t>(i)};
+    pred[i] = b.idx;
+    for (size_t j = r; j <= m; j += j & (~j + 1)) if (better(me, fw[j])) fw[j] = me;
+    if (better(me, top)) top = me;
+  }
+  std::fill(keep.begin(), keep.end(), 0);
+  for (int64_t j = top.idx; j >= 0; j = pred[static_cast<size_t>(j)]) keep[static_cast<size_t>(j)] = 1;
+  return true;
 }
 inline OrderStats order_witness(const std::vector<int64_t>& t) {
   OrderStats S;
@@ -283,6 +334,16 @@ inline OrderStats order_witness(const std::vector<int64_t>& t) {
   std::vector<uint8_t> keep(n, 0);
   for (int64_t j = static_cast<int64_t>(tails.back()); j >= 0; j = pred[static_cast<size_t>(j)]) keep[static_cast<size_t>(j)] = 1;
   std::vector<int64_t>().swap(pred);
+  if (static_cast<uint64_t>(tails.size()) < n) {   // there are outliers: prefer keeping the points on the regular grid
+    const std::vector<uint8_t> sc = grid_scores(t);
+    if (!sc.empty()) {
+      std::vector<uint8_t> k2(n, 0);
+      lis_grid(t, sc, k2);
+      uint64_t a = 0, b = 0, ga = 0, gb = 0;
+      for (size_t i = 0; i < n; ++i) { a += keep[i]; b += k2[i]; ga += keep[i] & sc[i]; gb += k2[i] & sc[i]; }
+      if (b == a && gb > ga) keep.swap(k2);   // same size, more on-grid points; otherwise the classic choice stays
+    }
+  }
   bool have = false; int64_t M = 0;
   S.t_min = S.t_max = t[0];
   for (size_t i = 0; i < n; ++i) {
