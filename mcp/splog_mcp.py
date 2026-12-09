@@ -251,20 +251,29 @@ def tool_defs(lang, files_enum=None, allow_write=False):
         },
         {
             "name": "splog_verify",
-            "title": T(lang, "Integrity and time order (format v5)", "完全性と時刻の順序（形式 v5）"),
+            "title": T(lang, "Integrity, sealer and time order (format v5/v6)", "完全性・封印者・時刻の順序（形式 v5/v6）"),
             "description": T(lang,
-                "Checks a file's integrity and the order of its stored times. Reads every block and CRC; for sealed files (format v5, "
-                "--seal) recomputes the SHA-256 in the seal; for files with a time stream checks the order witness: with the listed outliers "
-                "removed, the stored times never decrease. Returns status, file_sha256, sealed, seal.content_sha256_ok, order (outliers, "
-                "jumped_ahead, late, max_lateness_s, backward_steps, listed[index, time, kind, lateness_s]), problems and verdict. "
-                "Pass expect (a SHA-256 the user kept elsewhere) to detect a rewritten file; without it a seal only shows the file is "
-                "self-consistent, so never call a file untampered unless expect matched. tolerance (e.g. 500ms) also counts the outliers "
-                "late by more than that.",
-                "ファイルの完全性と、保存された時刻の順序を確かめる。全ブロックと CRC を読み、封印つき（形式 v5、--seal）なら封印の SHA-256 を計算し直し、"
-                "時刻列があれば順序の証人（挙げた外れ点を除くと時刻は一度も減らない）を確かめる。返り値は status、file_sha256、sealed、seal.content_sha256_ok、"
-                "order（outliers、jumped_ahead、late、max_lateness_s、backward_steps、listed[index, time, kind, lateness_s]）、problems、verdict。"
-                "書き換えを見破るには expect（ユーザーが別の場所に残した SHA-256）を渡す。expect がなければ封印は「ファイルが自己矛盾していない」ことしか示さないので、"
-                "expect が一致しない限り「改ざんされていない」とは書かない。tolerance（例 500ms）を付けると、それより大きく遅れた外れ点の数も返す。"),
+                "Checks a file's integrity, who sealed it and the order of its stored times. Reads every block and CRC. Format v6: follows "
+                "the SHA-256 block chain (chain.status ok / broken with first_bad_block / incomplete), checks seal version 2 (seal_sha256_ok, "
+                "chain_head_ok, file_length_ok, block_count_ok, stats_match) and reports the sealer: sealer.identity (present / absent), "
+                "sealer.public_key_fingerprint, signature.status (unsigned / ok / mismatch / not_checked; ok only with verify_key, a public key "
+                "the user trusts). Format v5: seal.content_sha256_ok. With a time stream it checks the order witness (order: outliers, "
+                "jumped_ahead, late, max_lateness_s, backward_steps, listed). verdict is ok, partial (nothing failed but something could not "
+                "be checked, listed in unverified, e.g. a signature without verify_key), nonconforming (readable and checked, but no hash "
+                "chain or no sealer identity: older formats) or failed (problems). Always state the sealer fingerprint and the verdict; never "
+                "call a partial or nonconforming file fully verified. The identity says who sealed the file (a self-declared key), not that "
+                "the data are right. Pass expect (a SHA-256 the user kept elsewhere) to detect a replaced file; without it a seal only shows "
+                "the file is self-consistent, so never call a file untampered unless expect matched. tolerance (e.g. 500ms) also counts the "
+                "outliers late by more than that.",
+                "ファイルの完全性、封印者、保存された時刻の順序を確かめる。全ブロックと CRC を読む。形式 v6 では SHA-256 のブロック連鎖をたどり（chain.status が ok / "
+                "broken（first_bad_block）/ incomplete）、封印 v2（seal_sha256_ok、chain_head_ok、file_length_ok、block_count_ok、stats_match）を確かめ、封印者を返す: "
+                "sealer.identity（present / absent）、sealer.public_key_fingerprint、signature.status（unsigned / ok / mismatch / not_checked。ok はユーザーが信頼する公開鍵 "
+                "verify_key を渡したときだけ）。形式 v5 は seal.content_sha256_ok。時刻列があれば順序の証人（order: outliers、jumped_ahead、late、max_lateness_s、"
+                "backward_steps、listed）。verdict は ok、partial（失敗はないが確かめられない項目がある。unverified に列挙。例: verify_key なしの署名）、nonconforming"
+                "（読めて検証もしたが、連鎖か封印者の識別子がない旧形式）、failed（problems）。封印者の指紋と verdict は必ず書く。partial や nonconforming を「完全に検証済み」と"
+                "書かない。識別子は誰が封印したか（自己申告の鍵）を示すだけで、データが正しいことは示さない。差し替えを見破るには expect（ユーザーが別の場所に残した SHA-256）"
+                "を渡す。expect がなければ封印は「ファイルが自己矛盾していない」ことしか示さないので、expect が一致しない限り「改ざんされていない」とは書かない。"
+                "tolerance（例 500ms）を付けると、それより大きく遅れた外れ点の数も返す。"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -272,6 +281,7 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                     "expect": {"type": "string", "description": T(lang, "SHA-256 (hex) of the file kept elsewhere (optional)", "別の場所に残したファイルの SHA-256（16 進、任意）")},
                     "tolerance": {"type": "string", "description": T(lang, "lateness allowed, e.g. 500ms, 2s (optional)", "許す遅れ。例 500ms, 2s（任意）")},
                     "list": {"type": "integer", "description": T(lang, f"how many outliers to list (default 20, at most {MAX_VERIFY_LIST})", f"挙げる外れ点の数（既定 20、最大 {MAX_VERIFY_LIST}）")},
+                    "verify_key": {"type": "string", "description": T(lang, "the sealer's public key file (.pub) the user trusts, in the data folder (optional)", "ユーザーが信頼する封印者の公開鍵ファイル（.pub、データのフォルダ内、任意）")},
                 },
                 "required": ["file"],
                 "additionalProperties": False,
@@ -466,12 +476,18 @@ class Server:
             except (TypeError, ValueError):
                 raise ToolError("list must be an integer")
             args += ["--list", str(max(0, min(MAX_VERIFY_LIST, n)))]
+            vk = a.get("verify_key")
+            if vk not in (None, ""):
+                if not str(vk).strip().lower().endswith(".pub"):
+                    raise ToolError("verify_key must be a public key file (.pub)")
+                args += ["--verify-key", self.resolve(vk, check_only=False)]
         elif name == "splog_encode" and self.allow_write:
             return self.encode(a)
         else:
             raise ToolError(f"unknown tool {name}")
         rc, out, err, ms = self.run(args)
-        # exit code 1 (truncated/corrupt) and 3 (compare --strict mismatch) still print JSON; only 2 is an error
+        # exit code 1 (truncated/corrupt), 3 (compare --strict mismatch), 4 (verify partial) and 5 (verify nonconforming)
+        # still print JSON; only 2 is an error
         if rc == 2 or not out:
             raise ToolError(self.hide_root(f"splog failed (rc={rc}): {err[:500]}"))
         return self.hide_root(out), False

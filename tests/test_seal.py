@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Tests for format v5: every point's time (--keep-time), the order witness and the seal (--seal), and splog verify.
+Since v0.4 the encoder writes format v6 by default; these tests write v5 with --version 5 (kept for compatibility) and
+check that it is still read and verified exactly as before (test_v6.py covers format v6).
 Usage: python3 test_seal.py <splog> <work dir>   Needs: Python 3.8+ (standard library only)
 
 (日本語) 形式 v5（全点の時刻 --keep-time、順序の証人と封印 --seal、splog verify）のテスト。標準ライブラリのみ。"""
@@ -24,7 +26,7 @@ def run(*args, rc=0):
 
 def w(n): return os.path.join(WORK, n)
 
-def verify(path, *extra, rc=0):
+def verify(path, *extra, rc=5):   # format v5 files verify as "nonconforming" (no chain, no sealer identity) since v0.4
     p = run("verify", path, *extra, rc=rc)
     return json.loads(p.stdout)
 
@@ -101,14 +103,14 @@ for name, t in PATS.items():
     vals = [f"{20 + (i % 50) / 10:.1f}" for i in range(n)]
     csv = w(f"{name}.csv"); f4 = w(f"{name}_v4.splog"); f5 = w(f"{name}_v5.splog")
     write_csv(csv, t, vals)
-    p4 = subprocess.run([SPLOG, "encode", csv, f4, "--quiet"], capture_output=True)   # v4 refuses times whose median interval is not positive
-    run("encode", csv, f5, "--seal", "--quiet")
+    p4 = subprocess.run([SPLOG, "encode", csv, f4, "--quiet", "--version", "4"], capture_output=True)   # v4 refuses times whose median interval is not positive
+    run("encode", csv, f5, "--seal", "--quiet", "--version", "5")
     sizes[name] = (os.path.getsize(f4) if p4.returncode == 0 else None, os.path.getsize(f5))
     got = decode_times(f5)
     check(got == t, f"{name}: decoded times differ from the source")
     v = verify(f5, "--tolerance", "8ms", "--list", "100000")
     r = ref_order(t)
-    check(v["verdict"] == "ok" and v["status"] == "ok", f"{name}: verdict {v['verdict']} {v['problems']}")
+    check(v["verdict"] == "nonconforming" and v["status"] == "ok", f"{name}: verdict {v['verdict']} {v['problems']}")
     check(v["seal"]["content_sha256_ok"] and v["seal"]["stats_match"], f"{name}: seal checks")
     o = v["order"]
     check(o["outliers"] == r["k"], f"{name}: outliers {o['outliers']} != minimal {r['k']}")
@@ -137,26 +139,28 @@ for name, t in PATS.items():
     print(f"  {name:14s} k={r['k']:6d} v4={str(sizes[name][0]):>7s} B  v5={sizes[name][1]:7d} B")
 check(sizes["batch8_rev"][1] > 0, "sizes")
 
-print("[2] v4 output is unchanged without the new options; --keep-time alone")
+print("[2] --version 4 still writes v4 (the default is v6); --keep-time alone")
 t = PATS["late1pct"]
 csv = w("late1pct.csv")
-p1 = run("encode", csv, w("x4.splog"), "--quiet")
-check(open(w("x4.splog"), "rb").read()[4] == 4, "default stays format v4")
-run("encode", csv, w("k5.splog"), "--keep-time", "--quiet")
+p1 = run("encode", csv, w("x4.splog"), "--quiet", "--version", "4")
+check(open(w("x4.splog"), "rb").read()[4] == 4, "--version 4 writes format v4")
+run("encode", csv, w("x6.splog"), "--quiet")
+check(open(w("x6.splog"), "rb").read()[4] == 6, "default is format v6")
+run("encode", csv, w("k5.splog"), "--keep-time", "--quiet", "--version", "5")
 b = open(w("k5.splog"), "rb").read()
 check(b[4] == 5 and b[41] == 1, "keep-time: v5, time flag only")
 v = verify(w("k5.splog"))
-check(v["verdict"] == "ok" and not v["sealed"] and v["time_stream"]["complete"] and "note" in v, "keep-time verify")
+check(v["verdict"] == "nonconforming" and not v["sealed"] and v["time_stream"]["complete"] and "note" in v, "keep-time verify")
 check(decode_times(w("k5.splog")) == t, "keep-time times")
 # zoom has exact row times
 z = json.loads(run("zoom", w("k5.splog"), "--start", 4095, "--count", 3).stdout)
 check(z["time_rule"].startswith("exact") and [parse_time(x) for x in z["row_times"]] == t[4095:4098], "zoom row_times across a block boundary")
 run("encode", csv, w("bad.splog"), "--keep-time", "--version", "3", rc=2)
 with open(w("raw.bin"), "wb") as f: f.write(struct.pack("<1000i", *range(1000)))
-run("encode", w("raw.bin"), w("raw5.splog"), "--keep-time", rc=2)   # no time column
-run("encode", w("raw.bin"), w("raw5.splog"), "--seal", "--quiet")    # seal only
+run("encode", w("raw.bin"), w("raw5.splog"), "--keep-time", "--version", "5", rc=2)   # no time column
+run("encode", w("raw.bin"), w("raw5.splog"), "--seal", "--quiet", "--version", "5")    # seal only
 v = verify(w("raw5.splog"))
-check(v["verdict"] == "ok" and v["sealed"] and not v["time_stream"]["present"] and "order" not in v, "raw input: seal without time")
+check(v["verdict"] == "nonconforming" and v["sealed"] and not v["time_stream"]["present"] and "order" not in v, "raw input: seal without time")
 check(v["seal"]["stats_match"], "raw seal stats")
 
 # ---- tampering
@@ -214,15 +218,15 @@ bad = bytearray(good[:o] + good[o + L:])
 bad[41] = 1; struct.pack_into("<I", bad, 252, crc32c(bytes(bad[:252])))
 open(w("t_d.splog"), "wb").write(bad)
 v = verify(w("t_d.splog"))
-check(v["verdict"] == "ok" and not v["sealed"], "stripped seal alone looks like an unsealed file")
+check(v["verdict"] == "nonconforming" and not v["sealed"], "stripped seal alone looks like an unsealed file")
 v = verify(w("t_d.splog"), "--expect", fsha, rc=1)
 check(not v["expect"]["match"] and v["verdict"] == "failed", "stripped seal caught by --expect")
 # (e) re-encoded from an edited source: a new self-consistent seal, caught only by --expect
 t2 = list(t); t2[100] -= 7 * P
 write_csv(w("edited.csv"), t2, [f"{20 + (i % 50) / 10:.1f}" for i in range(n)])
-run("encode", w("edited.csv"), w("t_e.splog"), "--seal", "--quiet")
+run("encode", w("edited.csv"), w("t_e.splog"), "--seal", "--quiet", "--version", "5")
 v = verify(w("t_e.splog"))
-check(v["verdict"] == "ok", "re-encoded file is self-consistent")
+check(v["verdict"] == "nonconforming", "re-encoded file is self-consistent")
 v = verify(w("t_e.splog"), "--expect", fsha, rc=1)
 check(not v["expect"]["match"], "re-encoded file caught by --expect")
 # (f) truncated: complete blocks still decode with exact times; verify fails
@@ -248,7 +252,7 @@ check("order" not in s4 and s4["format_version"] == 4, "summary v4 has no order 
 i = json.loads(run("info", w("late1pct_v5.splog")).stdout)
 check(i["format_version"] == 5 and i.get("sealed") is True and i.get("time_stream") is True, f"info v5 {i}")
 
-print("[5] random damage never crashes (verify / decode / summary / zoom exit 0 or 1)")
+print("[5] random damage never crashes (verify / decode / summary / zoom exit 0, 1 or 5)")
 frng = random.Random(5)
 bad_rc = 0
 for it in range(150):
@@ -264,8 +268,8 @@ for it in range(150):
     fn = w("fuzz.splog"); open(fn, "wb").write(b)
     for args in (["verify", fn], ["decode", fn], ["summary", fn], ["zoom", fn, "--start", "4000", "--count", "200"]):
         p = subprocess.run([SPLOG, *args], capture_output=True)
-        if p.returncode not in (0, 1): bad_rc += 1; print("  rc", p.returncode, args[0], mode, p.stderr.decode("utf-8", "replace")[:200])
-check(bad_rc == 0, f"fuzz: {bad_rc} runs exited with something other than 0/1")
+        if p.returncode not in (0, 1, 5): bad_rc += 1; print("  rc", p.returncode, args[0], mode, p.stderr.decode("utf-8", "replace")[:200])
+check(bad_rc == 0, f"fuzz: {bad_rc} runs exited with something other than 0/1/5")
 
 print(f"{checks} checks, {fails} failed")
 sys.exit(1 if fails else 0)

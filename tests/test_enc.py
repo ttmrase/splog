@@ -72,7 +72,7 @@ for n in (0, 1, 7, 4095, 4096, 4097, 50000):
         if n == 50000:
             s = js("summary", dst)
             se = s["series"]
-            check(s["format_version"] == 4 and se["known"] and se["source_type"] == typ and se["lossless"] and se["scale_exp"] == 0
+            check(s["format_version"] == 6 and se["known"] and se["source_type"] == typ and se["lossless"] and se["scale_exp"] == 0
                   and se["time_axis"] is None and se["stored_as"] == ("f32" if typ in ("f32", "f64") else "i32"), f"series {typ} {se}")
 # stdin -> stdout
 x = np.round(signal(9000)).astype("<i2")
@@ -331,8 +331,9 @@ c = js("compare", w("t_a.splg"), w("t_d.splg"))
 check("scale_exp" in c["config_diff"], f"compare scale diff {c.get('config_diff')}")
 # corruption: flip 1 bit in A of block 1 -> csv skips and continues, raw stops
 b = bytearray(open(w("t_a.splg"), "rb").read())
-off = 256; n0, nb0, la0, lb0 = struct.unpack_from("<4I", b, off); off += 64 + la0 + lb0
-n1, nb1, la1, lb1 = struct.unpack_from("<4I", b, off); b[off + 64 + la1 // 2] ^= 0x10
+off = 512 if b[4] == 6 else 256; bh = 72 if b[4] == 6 else 64   # format v6 (default): 512 B file header, 72 B block headers
+n0, nb0, la0, lb0 = struct.unpack_from("<4I", b, off); off += bh + la0 + lb0
+n1, nb1, la1, lb1 = struct.unpack_from("<4I", b, off); b[off + bh + la1 // 2] ^= 0x10
 open(w("t_bad.splg"), "wb").write(bytes(b))
 p = cli("decode", w("t_bad.splg"), rc=1)
 lines = p.stdout.decode().replace("\r\n", "\n").strip().split("\n")[1:]

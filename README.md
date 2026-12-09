@@ -89,7 +89,9 @@ splog decode temperature.splg --out restored.csv
 | `splog compare <a> <b>` | JSON: differences in anomaly counts, where they changed, and whether the detector settings match |
 | `splog zoom <file>` | JSON or CSV rows `[index, value, is_anomaly]` for a range |
 | `splog decode <file>` | CSV (`index,time,value`) or raw values (`--format raw\|raw-src`) |
-| `splog verify <file>` | JSON: integrity, seal and time order (format v5), the file's SHA-256 |
+| `splog verify <file>` | JSON: hash chain, seal, signature, sealer identity, series number, time order, conformance verdict (also `--dir` for a folder) |
+| `splog anchor <file>` | one JSON line to keep elsewhere, for `verify --anchor` |
+| `splog keygen <name>` | a sealer key pair `<name>.key` / `<name>.pub` |
 | `splog info <file>` | JSON from the file header only (instant) |
 
 Every position in the output is a 0-based index. Ranges are half-open
@@ -123,24 +125,90 @@ See [docs/MCP.md](docs/MCP.md) for Claude Desktop and the options.
   corrupt ranges explicitly (`corrupt_blocks`), and never invent values for them.
 - The core encoder and decoder do no heap allocation after `init`.
 
-## Time order and seals (format v5)
+## Sealing at acquisition (format v6)
 
-`splog encode --keep-time` stores every point's time exactly, not just a start time
-and a period. `--seal` adds a seal: the SHA-256 of the file and the time-order
-statistics. In both cases the file carries an *order witness*: the fewest points
-whose times break the order (late points, and points that jumped ahead such as a
-clock glitch). `splog verify` checks it in one pass and reports how many points are
-out of order and how late they are.
+Every file splog writes is format v6: each block is linked into a SHA-256 hash chain,
+and the file header carries the public key of the *sealer* (the program that encoded
+it) and its fingerprint. Run splog next to the instrument and encode its output as soon
+as it arrives; any later change to the values, the anomaly index or the times, and any
+missing, reordered or truncated block, is detected, and `splog verify` names the first
+block that differs.
 
 ```sh
-splog encode log.csv log.splg --seal      # prints the file's SHA-256: keep it somewhere else
-splog verify log.splg --expect <sha256> --tolerance 1s
+splog encode run.csv run.splg --keep-time --seal --sign --series lab1-hplc2 --state lab1.state
+splog anchor run.splg >> anchors.jsonl      # keep this line where the writer cannot change it
+splog verify run.splg --anchor anchors.jsonl --verify-key sealer.pub
+splog verify --dir runs/                    # also reports missing series numbers
 ```
 
-A seal shows that the file is self-consistent. To show that a file was not replaced
-later, compare its SHA-256 with a copy kept somewhere the writer cannot change
-(`--expect`). A seal cannot tell whether the clock was right. See
-[docs/FORMAT.md](docs/FORMAT.md#version-5-time-records-order-witness-and-seal).
+Everyday use does not change: `encode`, `decode`, `summary` and `zoom` take the same
+arguments and print the same things as before (the summary JSON gains one `sealer`
+field at the end). The proof only shows when you run `splog verify`. Nothing needs an
+account, a network or an outside service; anchoring a file elsewhere is up to you.
+
+Why the chain is on by default: proof that has to be switched on is rarely used (PGP is
+the precedent), the chain costs 8 bytes per block of thousands of points (plus 288 bytes per file), and the
+format is young enough that this is the cheapest time to change the default. A future
+where raw data must be handed in needs files that are chained from the start.
+
+- `--keep-time` stores every point's time; the file then carries an *order witness*
+  (the fewest points that break the time order, and how late they are).
+- `--seal` seals the chain head, the order statistics, the file length and the block
+  count; `--sign` adds an Ed25519 signature made with the sealer key.
+- `--series ID --state FILE` numbers the files of a series, so a sealed file that is not
+  handed in leaves a missing number.
+- `splog keygen NAME` makes a key pair. Without `--key`, the first encode makes a
+  per-user default key (like an SSH host key) and prints its fingerprint once. For an
+  instrument, prepare the key explicitly with `splog keygen` and pass it with `--key`;
+  see [Keys](docs/FORMAT.md#keys) for where keys live and their permissions.
+- `--version 4` and `--version 5` still write the old formats. Every older file can be
+  read and verified, and is reported as *nonconforming* (no sealer identity).
+
+`verify` exits 0 when everything checks out, 1 when something is wrong, 4 when
+something could not be checked (for example a signature without `--verify-key`), and 5
+when the file is readable but nonconforming. "Could not check" is never reported as
+success.
+
+### Trust boundary
+
+What a sealed file can prove:
+
+- Since it was sealed, the data, the anomaly index and the time information have not
+  changed by a single bit.
+- How the time order is broken: how many points, and how late (order witness).
+- With a signature: that the holder of that key sealed it.
+- With an external anchor: that a file with this content existed at the time it was
+  anchored.
+
+What it cannot prove:
+
+- That the instrument really produced these values (as long as sealing happens outside
+  the instrument).
+- That the clock was right.
+- That no experiment went unsealed (but the series number leaves a missing number).
+- The identity shows who sealed the file; it does not guarantee that the data are right.
+
+The sealer identity is there for attribution and accountability, not to guarantee that
+the content is right. A vendor that builds splog into its acquisition system as the
+sealer attaches that system's public key to every file; a fork that replaces the key is
+told apart as a different sealer (as with APK signing). The link between a key and an
+organisation starts from what the organisation declares, as with SSH host keys.
+
+**Third-party verification.** The scheme assumes that at least one verifier is
+independent of whoever submits a file. If the submitter and the verifier collude and
+both use forks that drop the rules, a check between those two will pass; this is a
+limit of any attestation scheme, not a flaw of this one. The defence is that anyone can
+verify again later: `splog verify` is free, runs offline on its own and checks a file
+completely from the file alone; an anchor line is enough to re-check a file later; and
+older files and files without an identity are always reported as readable but
+nonconforming.
+
+**The name "splog compatible".** An implementation may call itself splog compatible
+only if the files it seals carry a sealer identity and pass the reference verifier. The
+code licence (MIT) does not change.
+
+See [docs/FORMAT.md](docs/FORMAT.md#version-6-hash-chain-sealer-identity-seal-version-2-signature-series-number)
+for the format and [docs/CLI.md](docs/CLI.md) for the verify JSON.
 
 ## Limitations
 
@@ -153,5 +221,6 @@ later, compare its SHA-256 with a copy kept somewhere the writer cannot change
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Bundled zstd is BSD-licensed, see
+MIT, see [LICENSE](LICENSE). splog bundles zstd (BSD license) and Monocypher 4.0.2
+for Ed25519 (CC0-1.0, or BSD-2-Clause as a fallback); their licence texts are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

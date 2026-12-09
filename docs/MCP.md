@@ -15,11 +15,11 @@ calls the `splog` executable for every request and never loads a whole log into 
 |---|---|
 | `splog_list_files` | Lists the `.splg` files in the data folder (and CSV/TSV inputs with `include_inputs`). |
 | `splog_info` | Reads only the file header: type, unit, name, time axis, detector settings. |
-| `splog_summary` | Overview of one log: health, detector, series, anomaly statistics, stuck values, steps, notable blocks. |
+| `splog_summary` | Overview of one log: health, detector, series, anomaly statistics, stuck values, steps, notable blocks; at the end `sealer` (identity, fingerprint, signature state), without any check or verdict. |
 | `splog_compare` | Differences between two logs, with the main cause and the ranges that changed. |
 | `splog_zoom` | Exact values of up to 2,000 points, with the anomaly flag of each point. |
 | `splog_check` | Exact values of up to 100 listed indexes (any spread). The agent re-reads every value it cites right before answering. |
-| `splog_verify` | Integrity and time order: CRCs, the seal of format v5 files, the order witness, and the file's SHA-256 (optionally compared with a value kept elsewhere). |
+| `splog_verify` | Integrity, sealer and time order: CRCs, the hash chain, the seal (v5/v6), the signature (`verify_key`: a trusted `.pub` in the data folder), the sealer identity, the order witness and the file's SHA-256 (optionally compared with a value kept elsewhere). The only tool that gives verdicts (`ok`, `partial`, `nonconforming`, `failed`). |
 | `splog_encode` | Converts a CSV/TSV/raw file into a new `.splg`. Only with `--allow-write`. |
 
 All tools except `splog_encode` are read-only. The server also sends instructions

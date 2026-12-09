@@ -36,9 +36,11 @@
 #include "splog_io.hpp"
 #include "splog_platform.hpp"
 #include "splog_sha256.hpp"
+#include "splog_sign.hpp"
 #include "splog_trend.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -542,6 +544,16 @@ static std::vector<Stuck> stuck_values(const Analysis& a, size_t maxn = 5) {
 }
 static double gmean(const Analysis& a) { return a.nA ? a.wsum / a.nA : NAN; }
 
+// ---- sealer identity from the file header (summary; verify adds the checks)
+// Addendum 1 adds "sealer" to summary/info; addendum 3 (R3) keeps it to exactly the three fields and no notes:
+// verdicts, warnings and checks belong to splog verify.
+static void put_sealer_header(Out& o, const FileInfo& fi) {
+  o.raw(",\"sealer\":{\"identity\":"); o.str(fi.has_identity() ? "present" : "absent");
+  o.raw(",\"public_key_fingerprint\":");
+  if (fi.has_identity()) o.str(Sha256::hex(fi.key_fp)); else o.raw("null");
+  o.raw(",\"signature\":"); o.str(fi.is_signed() ? "not_checked" : "unsigned");
+  o.raw("}");
+}
 // ---- shared JSON parts
 static void put_detector(Out& o, const Analysis& a) {
   const FileInfo& fi = a.fi;
@@ -1212,7 +1224,9 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
       o.raw("}");
     }
   }
-  o.raw("]}");
+  o.raw("]");
+  put_sealer_header(o, a.fi);   // last: present, but not in front (addendum 3, R3)
+  o.raw("}");
 }
 
 // ------------------------------------------------------------------ compare
@@ -1646,13 +1660,18 @@ static int decode_cmd(const std::string& path, uint64_t start, uint64_t count, b
 }
 
 
-// ------------------------------------------------------------------ verify (format v5 seal and order witness)
+// ------------------------------------------------------------------ verify (format v5/v6: chain, seal, signature, order witness)
 // Reads every block (all CRCs), every time record and the seal, then:
-//   - recomputes the SHA-256 of the bytes before the seal and compares it with the seal (content_sha256_ok)
+//   - version 6: follows the SHA-256 block chain (links in every block header, head in the trailer) and reports the first
+//     block that no longer matches; checks seal version 2 (seal hash, chain head, file length, block count, order statistics);
+//     with --verify-key checks the Ed25519 signature of the seal hash
+//   - version 5: recomputes the SHA-256 of the bytes before the seal and compares it with the seal (content_sha256_ok)
 //   - checks the order witness: with the listed outliers removed, the times never decrease (n - k - 1 comparisons)
-//   - recomputes the order statistics and compares them with the seal (stats_match)
-//   - computes the SHA-256 of the whole file; --expect HEX compares it with a value kept elsewhere
+//   - computes the SHA-256 of the whole file; --expect HEX / --anchor RECORD compare it with a value kept elsewhere
 // --tolerance DUR also counts the outliers that are late by more than DUR (outliers within DUR are only reordered a little).
+// Verdict: "ok" (everything the file claims was checked and holds), "failed", or "partial" (nothing failed, but something
+// could not be checked, e.g. a signature without --verify-key). Never report "partial" as success.
+// --dir DIR verifies every splog file in a folder and reports missing / repeated series numbers.
 static bool sha_file(FILE* f, uint64_t upto, bool all, uint8_t out[32]) {
   if (std::fseek(f, 0, SEEK_SET) != 0) return false;
   Sha256 h;
@@ -1669,24 +1688,66 @@ static bool sha_file(FILE* f, uint64_t upto, bool all, uint8_t out[32]) {
   h.final(out);
   return true;
 }
-static int verify_cmd(const std::string& path, int64_t tol_ns, const std::string& expect, size_t max_list, StreamDecoder& sd, Out& o) {
+static std::string lower_hex(std::string e) {
+  for (auto& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return e;
+}
+struct VerifyOpt {
+  int64_t tol_ns = -1;
+  size_t max_list = 20;
+  std::string expect;                 // lower-case hex, or empty
+  bool anchor = false;                // --anchor given
+  std::string anchor_file_sha, anchor_seal_sha;   // from the record (seal may be empty)
+  bool key = false;                   // --verify-key given
+  uint8_t pk[32] = {}, fp[32] = {};
+};
+struct VerifyRes {
+  bool opened = false;
+  int version = 0;
+  std::string status, verdict = "failed", chain = "absent", signature = "unsigned", identity = "absent";
+  bool sealed = false, has_series = false;
+  std::string series_id, key_fp, file_sha, seal_sha, chain_head;
+  uint64_t seq = 0, points = 0, bytes = 0;
+  std::vector<std::string> problems, unverified, nonconformities;
+};
+static std::string json_list(const std::vector<std::string>& v) {
+  Out o; o.raw("[");
+  for (size_t i = 0; i < v.size(); ++i) { if (i) o.raw(","); o.str(v[i]); }
+  o.raw("]");
+  return o.s;
+}
+static void verify_one(const std::string& path, const VerifyOpt& opt, StreamDecoder& sd, Out& o, VerifyRes& R) {
+  R = VerifyRes{};
   FileSrc src; src.f = splog_platform::u8fopen(path, "rb");
-  if (!src.f) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), path.c_str()); return 2; }
-  std::setvbuf(src.f, g_vbuf[0], _IOFBF, sizeof g_vbuf[0]);
-  std::vector<std::string> problems;
   o.raw("{\"schema_version\":1,\"command\":\"verify\",\"file\":"); o.str(path);
+  if (!src.f) {
+    R.status = "io_error"; R.problems.push_back("cannot open the file");
+    o.raw(",\"status\":\"io_error\",\"problems\":"); o.raw(json_list(R.problems).c_str()); o.raw(",\"verdict\":\"failed\"}");
+    return;
+  }
+  std::setvbuf(src.f, g_vbuf[0], _IOFBF, sizeof g_vbuf[0]);
+  std::vector<std::string>& problems = R.problems;
+  std::vector<std::string>& unverified = R.unverified;
   if (!sd.open(src.reader())) {
     std::fclose(src.f);
-    o.f(",\"status\":\"corrupt\",\"reason\":\"%s\",\"verdict\":\"failed\"}", fail_name(sd.fail_reason()));
-    return 1;
+    R.status = "corrupt"; problems.push_back(std::string("file header: ") + fail_name(sd.fail_reason()));
+    o.f(",\"status\":\"corrupt\",\"reason\":\"%s\",\"problems\":", fail_name(sd.fail_reason()));
+    o.raw(json_list(problems).c_str()); o.raw(",\"verdict\":\"failed\"}");
+    return;
   }
+  R.opened = true;
   const FileInfo fi = sd.info();
+  const bool v6 = fi.version >= 6;
+  R.version = fi.version; R.sealed = fi.sealed();
   TimeAxis ta; ta.init(fi);
   static VerifyState v;
   v = VerifyState{};
-  v.tol = tol_ns; v.max_list = max_list;
+  v.tol = opt.tol_ns; v.max_list = opt.max_list;
   sd.set_ext_handler(VerifyState::on_ext, &v);
-  sd.set_corrupt_handler(nullptr, nullptr);
+  // version 6: follow the chain past blocks whose payload alone is damaged, so the first changed block can be named
+  struct Bad { std::vector<uint64_t> blocks; static void cb(void* u, uint64_t b, uint64_t, uint32_t, Fail) { static_cast<Bad*>(u)->blocks.push_back(b); } } bad;
+  sd.set_corrupt_handler(v6 ? Bad::cb : nullptr, &bad);
+  sd.set_chain_check(v6);
   uint64_t points = 0, blocks = 0;
   sd.decode_blocks([&](uint64_t base, const uint32_t*, uint32_t n) {
     if (fi.has_time_records()) {
@@ -1698,32 +1759,77 @@ static int verify_cmd(const std::string& path, int64_t tol_ns, const std::string
     }
     points = base + n; ++blocks; v.base = points;
   });
+  // blocks skipped in tolerant mode still count as blocks (their points are not decoded)
+  if (!bad.blocks.empty()) { blocks = sd.chain_blocks(); }
   sd.set_ext_handler(nullptr, nullptr);
+  sd.set_corrupt_handler(nullptr, nullptr);
+  sd.set_chain_check(false);
   const Status st = sd.status();
-  if (fi.has_time_records() && v.trec != blocks && v.time_ok) { v.time_ok = false; v.time_problem = "time record without a block"; }
+  R.status = status_name(st);
+  R.points = points;
+  if (fi.has_time_records() && v.trec != blocks && v.time_ok && bad.blocks.empty()) { v.time_ok = false; v.time_problem = "time record without a block"; }
   o.f(",\"format_version\":%d,\"status\":\"%s\"", fi.version, status_name(st));
-  if (st != Status::Ok) { problems.push_back(std::string("file is ") + status_name(st) + (st == Status::Corrupt ? std::string(" (") + fail_name(sd.fail_reason()) + ")" : "")); }
+  if (st != Status::Ok) {
+    std::string p = std::string("file is ") + status_name(st);
+    if (!bad.blocks.empty()) { char b[96]; std::snprintf(b, sizeof b, " (payload damaged in %zu block(s), first %" PRIu64 ")", bad.blocks.size(), bad.blocks[0]); p += b; }
+    else if (st == Status::Corrupt) p += std::string(" (") + fail_name(sd.fail_reason()) + ")";
+    problems.push_back(p);
+  }
   o.f(",\"points\":%" PRIu64 ",\"blocks\":%" PRIu64, points, blocks);
   // whole-file hash (for comparing with a value kept elsewhere)
   uint8_t fsha[32];
   const bool fsha_ok = sha_file(src.f, 0, true, fsha);
-  if (fsha_ok) { o.raw(",\"file_sha256\":"); o.str(Sha256::hex(fsha)); }
-  if (!expect.empty()) {
-    std::string e = expect;
-    for (auto& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const bool match = fsha_ok && e == Sha256::hex(fsha);
+  std::fseek(src.f, 0, SEEK_END);
+  const uint64_t fsize = static_cast<uint64_t>(std::ftell(src.f));
+  R.bytes = fsize;
+  if (fsha_ok) { R.file_sha = Sha256::hex(fsha); o.raw(",\"file_sha256\":"); o.str(R.file_sha); }
+  if (!opt.expect.empty()) {
+    const bool match = fsha_ok && opt.expect == R.file_sha;
     o.f(",\"expect\":{\"given\":true,\"match\":%s}", match ? "true" : "false");
     if (!match) problems.push_back("file SHA-256 differs from --expect");
   }
+  // hash chain (version 6)
+  o.raw(",\"chain\":{");
+  if (!v6) {
+    o.raw("\"present\":false,\"status\":\"absent\",\"note\":\"format v5 and older have no hash chain\"}");
+  } else {
+    const int64_t fb = sd.chain_first_bad();
+    R.chain_head = Sha256::hex(sd.chain_head());
+    if (fb != -2) {
+      R.chain = "broken";
+      o.raw("\"present\":true,\"status\":\"broken\",\"first_bad_block\":");
+      if (fb < 0) o.raw("null,\"file_header_changed\":true"); else o.f("%" PRId64 ",\"file_header_changed\":false", fb);
+      char b[128];
+      if (fb < 0) std::snprintf(b, sizeof b, "hash chain broken: the file header changed");
+      else std::snprintf(b, sizeof b, "hash chain broken at block %" PRId64, fb);
+      problems.push_back(b);
+    } else if (sd.chain_complete()) {
+      R.chain = "ok";
+      o.raw("\"present\":true,\"status\":\"ok\"");
+    } else {
+      R.chain = "incomplete";
+      o.raw("\"present\":true,\"status\":\"incomplete\"");
+      problems.push_back("hash chain could not be followed to the end (the file is cut off or damaged)");
+    }
+    o.f(",\"blocks_checked\":%" PRIu64 ",\"head\":", sd.chain_blocks()); o.str(R.chain_head);
+    o.raw("}");
+  }
+  // series number (version 6)
+  if (fi.has_series) {
+    R.has_series = true; R.series_id = fi.series_id; R.seq = fi.seq;
+    o.raw(",\"series_id\":"); o.str(fi.series_id); o.f(",\"series_number\":%" PRIu64, fi.seq);
+  }
   // seal
   o.f(",\"sealed\":%s", fi.sealed() ? "true" : "false");
+  const bool seal_v2 = v.has_seal && v.seal.version >= 2;
   if (fi.sealed()) {
     o.raw(",\"seal\":{");
     if (!v.has_seal) { o.raw("\"present\":false}"); problems.push_back("header says sealed but no seal record was read"); }
-    else {
+    else if (!v6) {
+      if (v.seal.version != 1) problems.push_back("unexpected seal version for format v5");
       uint8_t csha[32];
       const bool cok = sha_file(src.f, v.seal_off, false, csha) && std::memcmp(csha, v.seal.sha, 32) == 0;
-      o.f("\"present\":true,\"content_sha256\":"); o.str(Sha256::hex(v.seal.sha));
+      o.f("\"present\":true,\"seal_version\":1,\"content_sha256\":"); o.str(Sha256::hex(v.seal.sha));
       o.f(",\"content_sha256_ok\":%s", cok ? "true" : "false");
       if (!cok) problems.push_back("bytes before the seal do not match the seal's SHA-256");
       bool sm = v.seal.total == points;
@@ -1732,6 +1838,89 @@ static int verify_cmd(const std::string& path, int64_t tol_ns, const std::string
              v.seal.max_back_ns == v.max_back && v.seal.t_min == v.tmin && v.seal.t_max == v.tmax;
       o.f(",\"stats_match\":%s}", sm ? "true" : "false");
       if (!sm) problems.push_back("order statistics in the seal differ from the data");
+    } else {
+      const Seal& S = v.seal;
+      R.seal_sha = Sha256::hex(S.seal_hash);
+      o.f("\"present\":true,\"seal_version\":%d,\"seal_sha256\":", S.version); o.str(R.seal_sha);
+      if (!seal_v2) { o.raw("}"); problems.push_back("format v6 needs seal version 2"); }
+      else {
+        const bool hok = S.seal_hash_ok;
+        const bool cok = R.chain == "ok" && std::memcmp(S.chain, sd.chain_head(), 32) == 0;
+        const bool lok = S.file_len == fsize, bok = S.nblocks == blocks;
+        const bool fok = ((S.flags & 1) != 0) == fi.has_time_records() && ((S.flags & 4) != 0) == fi.is_signed();
+        bool sm = S.total == points;
+        if (S.flags & 2)
+          sm = sm && S.k == v.k && S.k_early == v.k_early && S.max_late_ns == v.max_late && S.backward == v.backward &&
+               S.max_back_ns == v.max_back && S.t_min == v.tmin && S.t_max == v.tmax;
+        o.f(",\"seal_sha256_ok\":%s,\"chain_head_ok\":%s,\"file_length_ok\":%s,\"block_count_ok\":%s,\"flags_ok\":%s,\"stats_match\":%s}",
+            hok ? "true" : "false", cok ? "true" : "false", lok ? "true" : "false", bok ? "true" : "false", fok ? "true" : "false", sm ? "true" : "false");
+        if (!hok) problems.push_back("the seal hash does not match the seal's contents");
+        if (!cok) problems.push_back("the chain head in the seal differs from the data");
+        if (!lok) problems.push_back("the file length in the seal differs from the file");
+        if (!bok) problems.push_back("the block count in the seal differs from the data");
+        if (!fok) problems.push_back("the seal's flags differ from the file header");
+        if (!sm) problems.push_back("order statistics in the seal differ from the data");
+      }
+    }
+  }
+  // sealer identity and signature (version 6). The identity names who sealed the file (attribution); it says nothing
+  // about whether the data are right. A signature is checked against --verify-key (a key the reader trusts); without
+  // it, the signature is only checked against the key embedded in the file and reported as not_checked.
+  const bool ident = fi.has_identity();
+  R.identity = ident ? "present" : "absent";
+  if (ident) R.key_fp = Sha256::hex(fi.key_fp);
+  if (ident && !fi.fp_ok) problems.push_back("sealer identity: the fingerprint does not match the public key");
+  {
+    const char* reason = nullptr;
+    int embedded_ok = -1;   // signature valid for the embedded key (-1: not applicable)
+    if (!fi.is_signed()) {
+      R.signature = "unsigned";
+      if (opt.key) problems.push_back("--verify-key was given but the file is not signed");
+    } else {
+      const bool can = seal_v2 && v.seal.seal_hash_ok;
+      embedded_ok = can && splog_sign::check(v.seal.sig, fi.sealer_pk, v.seal.seal_hash) ? 1 : 0;
+      if (!seal_v2) { R.signature = "mismatch"; reason = "no seal record to check"; }
+      else if (!v.seal.seal_hash_ok) { R.signature = "mismatch"; reason = "the seal hash does not match the seal's contents"; }
+      else if (!embedded_ok) { R.signature = "mismatch"; reason = "the signature does not match the seal hash and the sealer's public key"; }
+      else if (!opt.key) { R.signature = "not_checked"; reason = "no --verify-key given (the signature is valid for the public key in the file, but that key is self-declared)"; unverified.push_back("signature (no --verify-key given)"); }
+      else if (std::memcmp(opt.pk, fi.sealer_pk, 32) != 0) { R.signature = "mismatch"; reason = "the given key is not the sealer key in this file"; }
+      else R.signature = "ok";
+      if (R.signature == "mismatch") problems.push_back(std::string("signature: ") + reason);
+    }
+    auto sig_obj = [&]() {
+      o.raw("{\"status\":"); o.str(R.signature);
+      if (fi.is_signed()) o.raw(",\"algorithm\":\"ed25519\"");
+      if (embedded_ok >= 0) o.f(",\"valid_for_embedded_key\":%s", embedded_ok ? "true" : "false");
+      if (reason) { o.raw(",\"reason\":"); o.str(reason); }
+      o.raw("}");
+    };
+    o.raw(",\"sealer\":{\"identity\":"); o.str(R.identity);
+    if (ident) {
+      o.raw(",\"algorithm\":\"ed25519\",\"public_key\":"); o.str(Sha256::hex(fi.sealer_pk));
+      o.raw(",\"public_key_fingerprint\":"); o.str(R.key_fp);
+      o.f(",\"fingerprint_ok\":%s", fi.fp_ok ? "true" : "false");
+      if (opt.key) o.f(",\"matches_verify_key\":%s", std::memcmp(opt.pk, fi.sealer_pk, 32) == 0 ? "true" : "false");
+    } else {
+      o.raw(",\"public_key_fingerprint\":null");
+    }
+    o.raw(",\"signature\":"); sig_obj();
+    o.raw(",\"note\":\"the identity shows who sealed the file (self-declared key); it does not guarantee that the data are right\"}");
+    o.raw(",\"signature\":"); sig_obj();
+  }
+  // conformance: a conforming file has the hash chain and a sealer identity (format v6). Older files are read and
+  // checked in full, but never reported as conforming.
+  if (!v6) R.nonconformities.push_back("no hash chain (format v" + std::to_string(fi.version) + ")");
+  if (!ident) R.nonconformities.push_back(v6 ? "no sealer identity" : "no sealer identity (format v" + std::to_string(fi.version) + ")");
+  // external anchor record
+  if (opt.anchor) {
+    const bool fm = fsha_ok && opt.anchor_file_sha == R.file_sha;
+    o.f(",\"anchor\":{\"given\":true,\"file_sha256_match\":%s,\"seal_sha256_match\":", fm ? "true" : "false");
+    if (!fm) problems.push_back("file SHA-256 differs from the anchor record");
+    if (opt.anchor_seal_sha.empty()) o.raw("null}");
+    else {
+      const bool sm = !R.seal_sha.empty() && opt.anchor_seal_sha == R.seal_sha;
+      o.raw(sm ? "true}" : "false}");
+      if (!sm) problems.push_back("seal hash differs from the anchor record");
     }
   }
   // time stream and order
@@ -1748,10 +1937,10 @@ static int verify_cmd(const std::string& path, int64_t tol_ns, const std::string
     o.raw(",\"first_time\":"); o.str(iso_exact(v.tmin, ta)); o.raw(",\"last_time\":"); o.str(iso_exact(v.tmax, ta));
     o.f(",\"witness_ok\":%s", v.witness_ok ? "true" : "false");
     if (!v.witness_ok) { o.f(",\"first_violation\":%" PRId64, v.first_violation); problems.push_back("order witness does not hold"); }
-    if (tol_ns >= 0) {
+    if (opt.tol_ns >= 0) {
       uint64_t beyond = v.k_early;
-      for (int64_t x : v.late) if (x > tol_ns) ++beyond;
-      o.raw(",\"tolerance_s\":"); o.num(double(tol_ns) / 1e9);
+      for (int64_t x : v.late) if (x > opt.tol_ns) ++beyond;
+      o.raw(",\"tolerance_s\":"); o.num(double(opt.tol_ns) / 1e9);
       o.f(",\"outliers_beyond_tolerance\":%" PRIu64, beyond);
     }
     o.raw(",\"claim\":");
@@ -1770,15 +1959,163 @@ static int verify_cmd(const std::string& path, int64_t tol_ns, const std::string
     o.f("],\"listed_all\":%s}", v.listed.size() == v.k ? "true" : "false");
   }
   std::fclose(src.f);
-  o.raw(",\"problems\":[");
-  for (size_t i = 0; i < problems.size(); ++i) { if (i) o.raw(","); o.str(problems[i]); }
-  o.raw("]");
-  const bool ok = problems.empty();
-  o.f(",\"verdict\":\"%s\"", ok ? "ok" : "failed");
-  if (ok && !fi.sealed()) o.raw(",\"note\":\"not sealed: only the CRC checks and (if present) the time stream were verified; CRCs do not protect against deliberate edits\"");
-  if (ok && fi.sealed() && expect.empty()) o.raw(",\"note\":\"the seal shows the file is self-consistent; to detect a rewritten file, compare file_sha256 with a copy kept elsewhere (--expect)\"");
+  o.raw(",\"problems\":"); o.raw(json_list(problems).c_str());
+  o.raw(",\"unverified\":"); o.raw(json_list(unverified).c_str());
+  o.f(",\"conformance\":{\"conforming\":%s,\"nonconformities\":", R.nonconformities.empty() ? "true" : "false");
+  o.raw(json_list(R.nonconformities).c_str()); o.raw("}");
+  R.verdict = !problems.empty() ? "failed" : !R.nonconformities.empty() ? "nonconforming" : !unverified.empty() ? "partial" : "ok";
+  o.raw(",\"verdict\":"); o.str(R.verdict);
+  const bool compared = !opt.expect.empty() || opt.anchor;
+  if (R.verdict != "failed") {
+    if (!fi.sealed() && !v6) o.raw(",\"note\":\"not sealed: only the CRC checks and (if present) the time stream were verified; CRCs do not protect against deliberate edits\"");
+    else if (!fi.sealed()) o.raw(",\"note\":\"not sealed: the hash chain shows that no block was changed, removed or reordered after the file was written, but anyone can rebuild a whole chain; seal the file and keep its SHA-256 elsewhere (splog anchor) to detect a replaced file\"");
+    else if (!compared) o.raw(",\"note\":\"the seal shows the file is self-consistent; to detect a rewritten or replaced file, compare file_sha256 with a copy kept elsewhere (--expect or --anchor)\"");
+    if (R.verdict == "partial") o.raw(",\"partial_note\":\"nothing failed, but the items under unverified could not be checked; do not report this file as fully verified\"");
+    if (R.verdict == "nonconforming") o.raw(",\"nonconforming_note\":\"readable, and the checks above passed, but the file does not meet the splog v6 rules (hash chain and sealer identity); do not report it as conforming\"");
+  }
   o.raw("}");
-  return ok ? 0 : 1;
+}
+static int verdict_rc(const std::string& v) { return v == "ok" ? 0 : v == "partial" ? 4 : v == "nonconforming" ? 5 : 1; }
+
+// "splog anchor" record (one JSON line) -> file SHA-256 and seal hash. The argument is a file holding the record, or the record itself.
+static bool read_anchor(const std::string& arg, VerifyOpt& opt) {
+  std::string s = arg;
+  if (s.empty() || s[0] != '{') {
+    FILE* f = splog_platform::u8fopen(arg, "rb");
+    if (!f) return false;
+    char buf[4096];
+    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    s.assign(buf, n);
+  }
+  auto field = [&](const char* k) -> std::string {
+    const std::string key = std::string("\"") + k + "\"";
+    size_t p = s.find(key);
+    if (p == std::string::npos) return "";
+    p = s.find(':', p + key.size());
+    if (p == std::string::npos) return "";
+    ++p;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+    if (p >= s.size() || s[p] != '"') return "";
+    const size_t e = s.find('"', p + 1);
+    return e == std::string::npos ? "" : lower_hex(s.substr(p + 1, e - p - 1));
+  };
+  opt.anchor_file_sha = field("file_sha256");
+  opt.anchor_seal_sha = field("seal_sha256");
+  auto hex64 = [](const std::string& x) { if (x.size() != 64) return false; for (char c : x) if (!std::isxdigit(static_cast<unsigned char>(c))) return false; return true; };
+  if (!hex64(opt.anchor_file_sha)) return false;
+  if (!opt.anchor_seal_sha.empty() && !hex64(opt.anchor_seal_sha)) return false;
+  opt.anchor = true;
+  return true;
+}
+
+static bool is_splog_file(const std::string& path) {
+  FILE* f = splog_platform::u8fopen(path, "rb");
+  if (!f) return false;
+  uint8_t m[4] = {};
+  const bool ok = std::fread(m, 1, 4, f) == 4 && get_u32(m) == kMagic;
+  std::fclose(f);
+  return ok;
+}
+static std::string base_name(const std::string& p) {
+  const size_t k = p.find_last_of("/\\");
+  return k == std::string::npos ? p : p.substr(k + 1);
+}
+
+// verify --dir: every splog file directly in a folder; series numbers grouped by series ID
+static int verify_dir(const std::string& dir, const VerifyOpt& opt, StreamDecoder& sd, Out& o) {
+  std::vector<std::string> names;
+  if (!splog_platform::list_files(dir, names)) { std::fprintf(stderr, TR("cannot read the folder %s\n", "フォルダ %s を読めません\n"), dir.c_str()); return 2; }
+  struct Ser { std::vector<std::pair<uint64_t, std::string>> nums; std::vector<std::string> fps; };
+  std::vector<std::string> ids;
+  std::unordered_map<std::string, Ser> ser;
+  std::vector<std::string> problems, unverified, nonconf;
+  uint64_t skipped = 0, unnumbered = 0, nfiles = 0;
+  o.raw("{\"schema_version\":1,\"command\":\"verify\",\"dir\":"); o.str(dir); o.raw(",\"files\":[");
+  for (const std::string& n : names) {
+    const std::string path = splog_platform::path_join(dir, n);
+    if ((n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0) || !is_splog_file(path)) { ++skipped; continue; }
+    Out tmp; VerifyRes R;
+    verify_one(path, opt, sd, tmp, R);
+    if (nfiles++) o.raw(",");
+    o.raw("{\"file\":"); o.str(n);
+    o.f(",\"format_version\":%d,\"status\":", R.version); o.str(R.status);
+    o.raw(",\"chain\":"); o.str(R.chain);
+    o.f(",\"sealed\":%s,\"signature\":", R.sealed ? "true" : "false"); o.str(R.signature);
+    o.raw(",\"sealer_identity\":"); o.str(R.identity);
+    if (!R.key_fp.empty()) { o.raw(",\"sealer_fingerprint\":"); o.str(R.key_fp); }
+    if (R.has_series) { o.raw(",\"series_id\":"); o.str(R.series_id); o.f(",\"series_number\":%" PRIu64, R.seq); }
+    if (!R.file_sha.empty()) { o.raw(",\"file_sha256\":"); o.str(R.file_sha); }
+    o.raw(",\"verdict\":"); o.str(R.verdict);
+    o.raw(",\"problems\":"); o.raw(json_list(R.problems).c_str());
+    o.raw("}");
+    if (R.verdict == "failed") problems.push_back(n + ": " + (R.problems.empty() ? std::string("failed") : R.problems[0]));
+    if (R.verdict == "partial") for (const auto& u : R.unverified) unverified.push_back(n + ": " + u);
+    if (R.verdict == "nonconforming") nonconf.push_back(n + ": " + R.nonconformities[0]);
+    if (R.has_series) {
+      if (!ser.count(R.series_id)) ids.push_back(R.series_id);
+      Ser& s = ser[R.series_id];
+      s.nums.push_back({R.seq, n});
+      if (!R.key_fp.empty() && std::find(s.fps.begin(), s.fps.end(), R.key_fp) == s.fps.end()) s.fps.push_back(R.key_fp);
+    } else ++unnumbered;
+  }
+  o.f("],\"splog_files\":%" PRIu64 ",\"other_files_skipped\":%" PRIu64 ",\"files_without_series\":%" PRIu64 ",\"series\":[", nfiles, skipped, unnumbered);
+  std::sort(ids.begin(), ids.end());
+  for (size_t si = 0; si < ids.size(); ++si) {
+    Ser& s = ser[ids[si]];
+    std::sort(s.nums.begin(), s.nums.end());
+    const uint64_t last = s.nums.back().first;
+    std::vector<uint64_t> missing, dup;
+    uint64_t nmiss = 0, expect = 1;
+    for (size_t i = 0; i < s.nums.size(); ++i) {
+      const uint64_t q = s.nums[i].first;
+      if (i && q == s.nums[i - 1].first) { if (dup.empty() || dup.back() != q) dup.push_back(q); continue; }
+      for (; expect < q; ++expect) { ++nmiss; if (missing.size() < 1000) missing.push_back(expect); }
+      expect = q + 1;
+    }
+    if (si) o.raw(",");
+    o.raw("{\"id\":"); o.str(ids[si]);
+    o.f(",\"files\":%zu,\"first\":%" PRIu64 ",\"last\":%" PRIu64 ",\"missing_count\":%" PRIu64 ",\"missing\":[", s.nums.size(), s.nums.front().first, last, nmiss);
+    for (size_t i = 0; i < missing.size(); ++i) o.f(i ? ",%" PRIu64 : "%" PRIu64, missing[i]);
+    o.f("],\"missing_listed_all\":%s,\"duplicates\":[", missing.size() == nmiss ? "true" : "false");
+    for (size_t i = 0; i < dup.size(); ++i) o.f(i ? ",%" PRIu64 : "%" PRIu64, dup[i]);
+    o.raw("],\"sealer_fingerprints\":"); o.raw(json_list(s.fps).c_str());
+    o.raw("}");
+    char b[256];
+    if (nmiss) { std::snprintf(b, sizeof b, "series %s: %" PRIu64 " missing number(s) between 1 and %" PRIu64, ids[si].c_str(), nmiss, last); problems.push_back(b); }
+    for (uint64_t d : dup) { std::snprintf(b, sizeof b, "series %s: number %" PRIu64 " is used by more than one file", ids[si].c_str(), d); problems.push_back(b); }
+    if (s.fps.size() > 1) { std::snprintf(b, sizeof b, "series %s: files are sealed with %zu different keys", ids[si].c_str(), s.fps.size()); problems.push_back(b); }
+  }
+  o.raw("],\"problems\":"); o.raw(json_list(problems).c_str());
+  o.raw(",\"unverified\":"); o.raw(json_list(unverified).c_str());
+  o.raw(",\"nonconforming\":"); o.raw(json_list(nonconf).c_str());
+  const std::string verdict = !problems.empty() || !nfiles ? "failed" : !nonconf.empty() ? "nonconforming" : !unverified.empty() ? "partial" : "ok";
+  if (nfiles == 0) { o.raw(",\"note_empty\":\"no splog files in this folder\""); }
+  o.raw(",\"verdict\":"); o.str(verdict);
+  o.raw(",\"note\":\"a missing number after the last one (the newest file removed) cannot be seen from the files alone; compare last with the sealer's state file or with an anchor record\"}");
+  return verdict_rc(verdict);
+}
+
+// splog anchor FILE: one JSON line to keep outside (timestamp authority, repository, lab notebook)
+static int anchor_cmd(const std::string& path, const VerifyOpt& opt, StreamDecoder& sd, Out& o) {
+  Out tmp; VerifyRes R;
+  verify_one(path, opt, sd, tmp, R);
+  if (R.verdict == "failed") {
+    std::fprintf(stderr, TR("%s does not verify; no anchor record was made (%s)\n", "%s は検証に通りません。固定用レコードは作りませんでした（%s）\n"),
+                 path.c_str(), R.problems.empty() ? "?" : R.problems[0].c_str());
+    std::fwrite(tmp.s.data(), 1, tmp.s.size(), stderr); std::fputc('\n', stderr);
+    return 1;
+  }
+  o.raw("{\"splog_anchor\":1,\"file\":"); o.str(base_name(path));
+  o.f(",\"bytes\":%" PRIu64 ",\"file_sha256\":", R.bytes); o.str(R.file_sha);
+  o.f(",\"format_version\":%d,\"points\":%" PRIu64, R.version, R.points);
+  o.raw(",\"seal_sha256\":"); if (R.seal_sha.empty()) o.raw("null"); else o.str(R.seal_sha);
+  o.raw(",\"chain_head\":"); if (R.chain_head.empty()) o.raw("null"); else o.str(R.chain_head);
+  o.raw(",\"series_id\":"); if (R.has_series) o.str(R.series_id); else o.raw("null");
+  o.raw(",\"series_number\":"); if (R.has_series) o.f("%" PRIu64, R.seq); else o.raw("null");
+  o.raw(",\"sealer_fingerprint\":"); if (R.key_fp.empty()) o.raw("null"); else o.str(R.key_fp);
+  o.f(",\"conforming\":%s}", R.nonconformities.empty() ? "true" : "false");
+  return 0;
 }
 
 // ------------------------------------------------------------------ main
@@ -1789,9 +2126,13 @@ static void usage() {
                "  splog-cli compare <a> <b> [--strict] [--merge-gap n] [--no-verify-a] [--timing]\n"
                "  splog-cli zoom <file> (--start i --count n | --center i --window w) [--json|--csv] [--timing]\n"
                "  splog-cli decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
-               "  splog-cli verify <file> [--expect SHA256] [--tolerance 500ms] [--list N]\n"
-               "%s", TR("exit: 0 ok, 1 file truncated/corrupt (output still written), 2 usage/IO error, 3 compare --strict config mismatch\n",
-                       "終了コード: 0 成功、1 ファイルが切れている・壊れている（出力は書く）、2 使い方・入出力の誤り、3 compare --strict で設定が違う\n"));
+               "  splog-cli verify <file> [--expect SHA256] [--anchor RECORD] [--verify-key KEY.pub] [--tolerance 500ms] [--list N]\n"
+               "  splog-cli verify --dir <folder> [--verify-key KEY.pub]   (every splog file; missing / repeated series numbers)\n"
+               "  splog-cli anchor <file> [--verify-key KEY.pub]           (one JSON line to keep outside: file SHA-256 + seal hash)\n"
+               "%s", TR("exit: 0 ok, 1 file truncated/corrupt or verify failed (output still written), 2 usage/IO error, 3 compare --strict config mismatch,\n"
+                        "      4 verify partial (nothing failed, but something could not be checked, e.g. a signature without --verify-key)\n",
+                       "終了コード: 0 成功、1 ファイルが切れている・壊れている、または verify 不合格（出力は書く）、2 使い方・入出力の誤り、3 compare --strict で設定が違う、\n"
+                       "            4 verify が一部未検証（失敗はないが確かめられない項目がある。例: --verify-key なしの署名）\n"));
 }
 
 #ifdef SPLOG_EMBED
@@ -1805,12 +2146,12 @@ int main(int argc0, char** argv0) {
   // Make stdout binary. In text mode Windows turns line breaks into CRLF and the output would differ from
   // other OSes (decode csv, zoom --csv, JSON). It also keeps raw output intact
   splog_platform::set_binary_stdout();
-  if (argc < 3) { usage(); return 2; }
+  if (argc < 3 && !(argc == 2 && std::string(argv[1]) == "verify")) { usage(); return 2; }
   std::string cmd = argv[1];
   std::vector<std::string> pos;
   Opt opt;
   bool csv = false, has_start = false, has_center = false;
-  std::string dfmt = "csv", outp, expect;
+  std::string dfmt = "csv", outp, expect, anchor_arg, key_path, dir;
   int64_t tol_ns = -1;
   size_t max_list = 20;
   uint64_t start = 0, count = 0, center = 0, window = 0;
@@ -1841,6 +2182,9 @@ int main(int argc0, char** argv0) {
     else if (a == "--format") { if (i + 1 >= argc) { usage(); return 2; } dfmt = argv[++i]; }
     else if (a == "--out") { if (i + 1 >= argc) { usage(); return 2; } outp = argv[++i]; }
     else if (a == "--expect") { if (i + 1 >= argc) { usage(); return 2; } expect = argv[++i]; }
+    else if (a == "--anchor") { if (i + 1 >= argc) { usage(); return 2; } anchor_arg = argv[++i]; }
+    else if (a == "--verify-key") { if (i + 1 >= argc) { usage(); return 2; } key_path = argv[++i]; }
+    else if (a == "--dir") { if (i + 1 >= argc) { usage(); return 2; } dir = argv[++i]; }
     else if (a == "--list") max_list = next();
     else if (a == "--tolerance") {
       if (i + 1 >= argc) { usage(); return 2; }
@@ -1874,8 +2218,32 @@ int main(int argc0, char** argv0) {
     if (count == 0 || count > (uint64_t(1) << 26)) { std::fprintf(stderr, "%s", TR("count must be 1..67108864\n", "count は 1〜67108864 です\n")); return 2; }
     double ms = 0;
     rc = zoom(pos[0], start, count, csv, sd, o, ms);
-  } else if (cmd == "verify" && pos.size() == 1) {
-    rc = verify_cmd(pos[0], tol_ns, expect, max_list, sd, o);
+  } else if ((cmd == "verify" && (pos.size() == 1) != !dir.empty()) || (cmd == "anchor" && pos.size() == 1)) {
+    VerifyOpt vo;
+    vo.tol_ns = tol_ns; vo.max_list = max_list;
+    if (!expect.empty()) {
+      vo.expect = lower_hex(expect);
+      bool okx = vo.expect.size() == 64;
+      for (char c : vo.expect) okx = okx && std::isxdigit(static_cast<unsigned char>(c));
+      if (!okx) { std::fprintf(stderr, "%s", TR("--expect must be a SHA-256 in hex (64 characters)\n", "--expect は 16 進 64 文字の SHA-256 です\n")); return 2; }
+    }
+    if (!anchor_arg.empty() && !read_anchor(anchor_arg, vo)) {
+      std::fprintf(stderr, TR("cannot read the anchor record %s (needs \"file_sha256\")\n", "固定用レコード %s を読めません（\"file_sha256\" が必要です）\n"), anchor_arg.c_str());
+      return 2;
+    }
+    if (!key_path.empty()) {
+      std::string err;
+      if (!splog_sign::read_key_file(key_path, splog_sign::kPublicTag, vo.pk, err)) {
+        std::fprintf(stderr, TR("cannot use the public key %s: %s\n", "公開鍵 %s を使えません: %s\n"), key_path.c_str(), err.c_str());
+        return 2;
+      }
+      vo.key = true;
+      splog_sign::fingerprint(vo.pk, vo.fp);
+    }
+    if (cmd == "anchor") rc = anchor_cmd(pos[0], vo, sd, o);
+    else if (!dir.empty()) rc = verify_dir(dir, vo, sd, o);
+    else { VerifyRes R; verify_one(pos[0], vo, sd, o, R); rc = R.opened || R.status != "io_error" ? verdict_rc(R.verdict) : 2; }
+    if (cmd == "anchor" && rc != 0) return rc;
   } else if (cmd == "decode" && pos.size() == 1) {
     if (dfmt != "csv" && dfmt != "raw" && dfmt != "raw-src") { usage(); return 2; }
     if (has_start && count == 0) { std::fprintf(stderr, "%s", TR("--count must be >= 1\n", "--count は 1 以上です\n")); return 2; }

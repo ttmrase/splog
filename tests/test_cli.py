@@ -42,10 +42,11 @@ def enc(src, dst, *opts):
 
 def blocks_of(path):   # version 3 block boundaries (offset, n, nb, la, lb)
     b = open(path, "rb").read()
-    off, out = {1: 16, 2: 16, 3: 48}.get(b[4], 256), []   # file header length (256 B for version 4)
+    off, out = {1: 16, 2: 16, 3: 48, 6: 512}.get(b[4], 256), []   # file header length (256 B for versions 4/5, 512 B for 6)
+    bh = 72 if b[4] >= 6 else 64                                   # block header length
     while struct.unpack_from("<I", b, off)[0] != 0x454C5053:
         n, nb, la, lb = struct.unpack_from("<4I", b, off)
-        out.append((off, n, nb, la, lb)); off += 64 + la + lb
+        out.append((off, n, nb, la, lb)); off += bh + la + lb
     return b, out, off
 
 def val_of(raw_u32, f32):
@@ -191,13 +192,14 @@ print("[truncated]")
 nm = "sensor_i32_5pct"; src = f"{DATA}/{nm}.i32"; raw = np.fromfile(src, dtype=np.uint32); isb = np.fromfile(f"{DATA}/{nm}.isb_fixed8", dtype=np.uint8)
 full = f"{WORK}/{nm}_fixed.splg"
 b, blks, toff = blocks_of(full)
+BH = 72 if b[4] >= 6 else 64   # block header length (format v6, the default: 72 B)
 ncut = 0
 for q in range(40):
     cp = rng.randrange(blks[0][0], len(b))   # cut after the file header
     if q == 0: cp = toff        # only the trailer is missing
     if q == 1: cp = blks[10][0]  # block boundary
     t = f"{WORK}/cut.splg"; open(t, "wb").write(b[:cp])
-    nfull = sum(1 for (off, n, nb, la, lb) in blks if off + 64 + la + lb <= cp)
+    nfull = sum(1 for (off, n, nb, la, lb) in blks if off + BH + la + lb <= cp)
     valid = min(len(raw), nfull * 4096)
     s, rc = js("summary", t)
     check(rc == 1 and s["status"] == "truncated" and s["valid_samples"] == valid and s["expected_samples"] is None, f"cut {cp}: {s.get('status')} {s.get('valid_samples')} want {valid}")
@@ -216,16 +218,16 @@ for q in range(60):
     k = rng.randrange(len(blks) - 1)
     off, n, nb, la, lb = blks[k]
     t = bytearray(b)
-    if kind == 0: t[off + 64 + rng.randrange(la)] ^= 1; reason = "crcA_mismatch"
+    if kind == 0: t[off + BH + rng.randrange(la)] ^= 1; reason = "crcA_mismatch"
     elif kind == 1:
         if lb == 0: continue
-        t[off + 64 + la + rng.randrange(lb)] ^= 1; reason = "crcB_mismatch"
+        t[off + BH + la + rng.randrange(lb)] ^= 1; reason = "crcB_mismatch"
     elif kind == 2: t[off + rng.randrange(60)] ^= 1 << rng.randrange(8); reason = "crcH_mismatch"
     else:   # damage A in 2 blocks
         k2 = (k + 1 + rng.randrange(len(blks) - 2)) % (len(blks) - 1)
         if k2 == k: continue
-        t[off + 64 + rng.randrange(la)] ^= 1
-        o2, _, _, la2, _ = blks[k2]; t[o2 + 64 + rng.randrange(la2)] ^= 1
+        t[off + BH + rng.randrange(la)] ^= 1
+        o2, _, _, la2, _ = blks[k2]; t[o2 + BH + rng.randrange(la2)] ^= 1
         reason = "crcA_mismatch"
     p = f"{WORK}/cor.splg"; open(p, "wb").write(bytes(t))
     s, rc = js("summary", p)

@@ -19,6 +19,7 @@
 ## 全点の時刻を持つファイル（形式 v5）
 - series.time_axis に exact_times: true があれば、すべての *_time と zoom の row_times は保存された時刻そのもの。そのまま使う。
 - summary に order があり outliers が 1 以上なら、値の異常とは別に「時刻の記録の乱れ」として報告する（件数、jumped_ahead / late、max_lateness_s、first_outliers の index と時刻）。完全性と全件の一覧は splog_verify を 1 回呼んで確かめる。splog_verify に expect を渡して一致しない限り、「改ざんされていない」とは書かない。
+- summary の末尾の `sealer`（識別子・public_key_fingerprint・署名の状態）は、誰が封印したか・信頼できるかを聞かれたときに伝える。確認と判定は splog_verify の結果だけで述べる。聞かれていなければ封印の話は持ち出さない。
 
 ## 判断の注意（必ず守る）
 - 「異常が増えた区間」は detected_anomalies.anomaly_rate_by_decile（各区間の異常率 = 件数 ÷ 点数）で判断する。anomaly_share_by_decile は「全異常のうちその区間に入る割合」で合計が 1 になる別物なので、異常率として書かない。
