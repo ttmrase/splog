@@ -470,15 +470,19 @@ struct SepConfig {
 
 // One-pass detector with a fixed look-ahead. Sink has a(index, raw) and b(index, raw).
 // They are called in ascending index order, exactly once per index.
-// Fixed-size state (about 0.4 KB, of which 256 B hold the first 64 points for the sigma0 estimate; not needed if sigma0 is given).
+// Fixed-size state (about 0.7 KB, of which 512 B hold the first 64 points for the sigma0 estimate; not needed if sigma0 is given).
+// det_ver 2, float32: non-finite points do not count toward the 64; they are held as runs (raw, count) and replayed in order,
+// so a log that starts with missing values estimates sigma0 from its first 64 finite points.
 template <class Sink>
 class Separator {
+  struct WarmRun { uint32_t raw; uint32_t pos; uint64_t count; };   // non-finite run held during the warm-up
+  static constexpr int kWarmRuns = 16;
  public:
   void init(const SepConfig& c) {
     cfg_ = c;
     vs_ = c.dtype == DType::F32 && c.det_ver >= 2;
     reset_next_ = false;
-    nwarm_ = 0; nin_ = 0; i_ = 0; nstep_ = 0; nsig_ = 0;
+    nwarm_ = 0; nruns_ = 0; nin_ = 0; i_ = 0; nstep_ = 0; nsig_ = 0;
     warmed_ = c.sigma0 > 0;
     sigma0_ = warmed_ ? c.sigma0 : 1.0;
     ewma_ = sigma0_ * 0.8;
@@ -486,6 +490,13 @@ class Separator {
   }
   void push(uint32_t raw, Sink& s) {
     if (!warmed_) {
+      if (nonfinite(raw)) {                          // det_ver 2, float32 only (always false otherwise)
+        if (nruns_ > 0 && runs_[nruns_ - 1].pos == nwarm_ && runs_[nruns_ - 1].raw == raw) { ++runs_[nruns_ - 1].count; return; }
+        if (nruns_ < kWarmRuns) { runs_[nruns_++] = WarmRun{raw, nwarm_, 1}; return; }
+        start(s);                                    // too many separate gaps: estimate from what we have
+        feed(raw, s);
+        return;
+      }
       warm_[nwarm_++] = raw;
       if (nwarm_ == kWarm) start(s);
       return;
@@ -532,16 +543,36 @@ class Separator {
     int nd = 0;
     double minstep = INFINITY, mag = 0;
     int nmag = 0;
+    // warm_ holds only finite points. x[j] = position of warm_[j] counted from the first held point
+    // (a run at pos p sits just before warm_[p]). Neighbours (no gap) use the plain second difference, exactly as before;
+    // across a gap the second divided difference is scaled to the same noise variance (6 sigma^2), so a log with
+    // missing values in its first points still gets an estimate (linear trends cancel either way).
+    int r = 0;
+    double x[kWarm];
+    {
+      uint64_t off = 0;
+      int t = 0;
+      for (uint32_t j = 0; j < nwarm_; ++j) {
+        while (t < nruns_ && runs_[t].pos == j) off += runs_[t++].count;
+        x[j] = static_cast<double>(off + j);
+      }
+    }
     for (uint32_t j = 0; j < nwarm_; ++j) {
       const double a = dv(warm_[j]);
-      if (!std::isfinite(a)) continue;
       mag += std::fabs(a); ++nmag;
       if (j + 1 < nwarm_) {
         const double b = dv(warm_[j + 1]);
-        if (std::isfinite(b) && b != a) minstep = std::min(minstep, std::fabs(b - a));
+        const double h1 = x[j + 1] - x[j];
+        if (h1 == 1.0 && b != a) minstep = std::min(minstep, std::fabs(b - a));
         if (j + 2 < nwarm_) {
           const double c = dv(warm_[j + 2]);
-          if (std::isfinite(b) && std::isfinite(c)) d2[nd++] = (c - b) - (b - a);
+          const double h2 = x[j + 2] - x[j + 1];
+          if (h1 == 1.0 && h2 == 1.0) {
+            d2[nd++] = (c - b) - (b - a);
+          } else {
+            const double u = 1.0 / h1, v = 1.0 / h2;
+            d2[nd++] = ((c - b) * v - (b - a) * u) * std::sqrt(6.0 / (u * u + (u + v) * (u + v) + v * v));
+          }
         }
       }
     }
@@ -558,7 +589,15 @@ class Separator {
     ewma_ = sigma0_ * 0.8;
     dfixed_ = cfg_.k * sigma0_;
     warmed_ = true;
-    for (uint32_t j = 0; j < nwarm_; ++j) feed(warm_[j], s);
+    for (uint32_t j = 0; j < nwarm_; ++j) {          // replay in the original order
+      while (r < nruns_ && runs_[r].pos == j) feed_run(runs_[r++], s);
+      feed(warm_[j], s);
+    }
+    while (r < nruns_) feed_run(runs_[r++], s);
+    nruns_ = 0;
+  }
+  void feed_run(const WarmRun& w, Sink& s) {
+    for (uint64_t t = 0; t < w.count; ++t) feed(w.raw, s);
   }
   static double median(double* a, int n) {
     std::sort(a, a + n);
@@ -709,6 +748,8 @@ class Separator {
   SepConfig cfg_{};
   uint32_t warm_[kWarm]{};
   uint32_t nwarm_ = 0;
+  WarmRun runs_[kWarmRuns]{};
+  int nruns_ = 0;
   bool warmed_ = false, vs_ = false, reset_next_ = false;
   uint32_t ring_[kRing]{};
   uint64_t nin_ = 0, i_ = 0, nstep_ = 0, nsig_ = 0;
@@ -796,7 +837,8 @@ class Encoder {
     }
     hdr_written_ = false;
     // The version 3 file header records the sigma0 actually used, so it is delayed until just before the first block
-    // (the sigma0 estimate finishes after 64 points and the first block comes out at 4,096, so there is no real delay).
+    // (the separator emits nothing before its sigma0 estimate is done, so the first block always comes after it;
+    // without leading missing values that is after 64 points, long before the first block at 4,096).
     return ver_ >= 3 ? true : write_file_header();
   }
   bool push(const void* samples, size_t n) {

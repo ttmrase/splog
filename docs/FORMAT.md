@@ -94,6 +94,10 @@ under either detector rule decode the same way.
   (σ0 is in value units; its lower bound is the decimal resolution for decimal text,
   else estimated from the leading points). NaN and ±Inf always go to B and do not
   enter the mainline history; the mainline restarts at the next finite point.
+  Since v0.4, σ0 is estimated from the first 64 *finite* points (missing values before
+  or between them do not count), so a log that starts with missing values gets the same
+  σ0 and decisions as the same log without them. Files without missing values among
+  their first points are written exactly as before.
 - **Rules 0/1 (v0.1):** float32 values were compared through the order-preserving
   map, which is not linear: near zero, tiny changes looked huge. NaN could enter the
   mainline. `splog encode --detector 1` still writes this for comparison.

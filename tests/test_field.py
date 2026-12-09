@@ -175,6 +175,57 @@ for f in ("late_spikes", "noise_gap"):
     tr = trends(f + "8.splg")
     check(tr.get("segments") == [] and tr.get("oscillation") is None, f"{f}: no trend ({tr.get('segments')})")
 
+print("[9] a log that starts with missing values: sigma0 from the first 64 finite points (same decisions as without the gap)")
+import random
+rnd = random.Random(11)
+base = [round(20 + rnd.gauss(0, 0.5), 2) for _ in range(6000)]
+for i in (800, 1700, 2900, 4100, 5300):
+    base[i] = round(base[i] + 12, 2)
+
+
+def write_vals(name, vals):
+    with open(w(name), "w", newline="\n") as f:
+        f.write("t,value\n")
+        for i, v in enumerate(vals):
+            f.write(f"{i},{'' if v is None else f'{v:.2f}'}\n")
+
+
+write_vals("lead_ref.csv", base)
+enc("lead_ref.csv", "lead_ref.splg", "--column", "value", "--decimal", "float")
+ref, _ = flagged("lead_ref.splg")
+ref_s0 = js("summary", w("lead_ref.splg"))["detector"]["sigma0_raw"]
+for lead in (64, 300, 5000):
+    write_vals(f"lead{lead}.csv", [None] * lead + base)
+    enc(f"lead{lead}.csv", f"lead{lead}.splg", "--column", "value", "--allow-missing")
+    got, _ = flagged(f"lead{lead}.splg")
+    s = js("summary", w(f"lead{lead}.splg"))
+    shifted = {i - lead for i in got}
+    print(f"  {lead} leading missing: {len(got)} flagged (no gap: {len(ref)}), sigma0 {s['detector']['sigma0_raw']} (no gap: {ref_s0})")
+    check(shifted == ref, f"lead {lead}: same decisions as without the gap (extra {sorted(shifted - ref)[:8]}, lost {sorted(ref - shifted)[:8]})")
+    check(abs(s["detector"]["sigma0_raw"] - ref_s0) < 1e-6 * max(1.0, ref_s0), f"lead {lead}: header sigma0 from the finite points ({s['detector']['sigma0_raw']} vs {ref_s0})")
+    check(s["detected_anomalies"]["nonfinite"] == lead, f"lead {lead}: nonfinite count")
+# missing values scattered through the first points: the estimate waits for 64 finite points
+sc = list(base)
+for i in range(0, 120, 3):
+    sc[i] = None
+write_vals("lead_scatter.csv", sc)
+enc("lead_scatter.csv", "lead_scatter.splg", "--column", "value", "--allow-missing")
+got, _ = flagged("lead_scatter.splg")
+s0 = js("summary", w("lead_scatter.splg"))["detector"]["sigma0_raw"]
+print(f"  every third of the first 120 missing: {len(got)} flagged, sigma0 {s0}")
+check(got == ref and 0.7 * ref_s0 < s0 < 1.4 * ref_s0, f"scattered: about the same decisions ({sorted(got ^ ref)[:8]}, sigma0 {s0})")
+# more separate gaps than the warm-up holds (16): still lossless and sane
+mg = list(base)
+for i in range(0, 200, 2):
+    mg[i] = None
+write_vals("lead_many.csv", mg)
+enc("lead_many.csv", "lead_many.splg", "--column", "value", "--allow-missing")
+got, _ = flagged("lead_many.splg")
+dv = run("decode", w("lead_many.splg")).stdout.decode().splitlines()
+src = open(w("lead_many.csv")).read().splitlines()
+check(len(dv) == len(src) and all(x.split(",")[-1] == "NaN" if not y.split(",")[-1] else float(x.split(",")[-1]) == float(y.split(",")[-1]) for x, y in zip(dv[1:], src[1:])), f"many gaps: decode returns every value ({len(dv)} lines)")
+check(len(got) < 3 * len(ref) + 5, f"many gaps: no flood of anomalies ({len(got)})")
+
 print(f"{checks} checks")
 print("result: all passed" if not fails else f"result: {fails} FAILED")
 sys.exit(1 if fails else 0)
