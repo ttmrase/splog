@@ -12,7 +12,7 @@
 
 ## データの約束
 - index は 0 始まり、区間はすべて半開区間 [start, end)。1 ブロック = 4,096 点で、ブロック b は [b×4096, (b+1)×4096)。
-- 「本線」は検出器が正常とみなした点、「B」（detected_anomalies、zoom の is_anomaly=1）は検出器が異常として分けた点。
+- 「本線」は検出器が正常とみなした点、「B」（detected_anomalies、zoom の is_anomaly=1）は検出器が異常として分けた点。欠損点（値 "NaN"）は異常ではない（is_anomaly=0）。
 - series に、元の型・単位（unit）・名前・時間軸（time_axis）がある。値は実際の値（単位つき）として読む。
 - 時間軸があるファイルでは、位置に *_time（ISO 8601）、長さに duration_s が付く。回答では index と一緒に時刻も書く。時刻は自分で計算せず、ツールが返した *_time をそのまま使う。zoom の行の時刻を計算する必要があるときは start_time + (index − start) × period_s だが、time_jump_in_range があればその点（記録された実際の時刻）から数え直す（time_rule に書いてある）。times_approximate_from_index があれば、その index から先の時刻は近似。
 

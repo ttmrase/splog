@@ -555,6 +555,11 @@ static void put_detector(Out& o, const Analysis& a) {
   o.f(",\"sigma0_given\":%s,\"M\":%u,\"L\":%u,\"step_rule\":", fi.sigma0_given ? "true" : "false", fi.M, fi.L); o.num(fi.step_rule);
   o.raw(",\"zstd_level\":"); o.f("%d", fi.level);
   o.f(",\"rules\":%d", fi.det_ver);
+  if (fi.adaptive) {   // the adaptive threshold follows the extrapolation residual, about 1.7 sigma on steady noise
+    o.raw(",\"adaptive_note\":\"adaptive: the threshold follows the recent noise of the extrapolation (on steady noise about 1.7x the fixed threshold with the same k), so it suits signals whose noise changes (spectra, day/night). On a flat series it misses small single-point spikes that the fixed threshold catches");
+    if (a.trend.computed && !a.trend.osc.ok) o.raw("; no daily-like oscillation was found here, so encoding without --adaptive may suit this series better");
+    o.raw("\"");
+  }
   o.raw("}");
 }
 static void put_corrupt(Out& o, const Analysis& a) {
@@ -796,10 +801,15 @@ static void trend_segments(Analysis& a, StreamDecoder& sd, const BlockIndex& idx
     for (double x : tmp) if (!std::isnan(x)) fin.push_back(x);
     return splog_trend::median_of(fin);
   };
+  std::vector<splog_trend::Seg> kept;
   for (auto& sg : a.trend.segs) {
     Analysis::TrendInfo ti;
     ti.before = level(sg.s > k ? sg.s - k : 0, sg.s + 1);
     ti.after = level(sg.e - 1, sg.e - 1 + k);
+    // the levels just outside must confirm the move: same direction and at least half the threshold
+    if (std::isfinite(ti.before) && std::isfinite(ti.after) &&
+        (sg.up ? ti.after - ti.before : ti.before - ti.after) < 0.5 * a.trend.h) continue;
+    kept.push_back(sg);
     auto it = std::lower_bound(a.bpos.begin(), a.bpos.end(), sg.s);
     for (uint64_t prev = UINT64_MAX; it != a.bpos.end() && *it < sg.e; ++it) {
       if (prev == UINT64_MAX || *it != prev + 1) ++ti.spikes;
@@ -811,6 +821,7 @@ static void trend_segments(Analysis& a, StreamDecoder& sd, const BlockIndex& idx
     }
     a.trend_info.push_back(ti);
   }
+  a.trend.segs.swap(kept);
 }
 
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
@@ -1418,6 +1429,10 @@ static int zoom(const std::string& path, uint64_t start, uint64_t count, bool cs
   }
   if (ist == Status::Corrupt && st == Status::Ok && end > avail) st = Status::Corrupt;
   sd.set_ext_handler(nullptr, nullptr);
+  // missing points (NaN) are stored in B but are not anomalies (as in summary): is_anomaly = 0
+  if (dt == DType::F32)
+    for (uint64_t i = 0; i < count; ++i)
+      if (have[i] && (val[i] & 0x7F800000u) == 0x7F800000u && (val[i] & 0x007FFFFFu)) flag[i] = 0;
   uint64_t nret = 0;
   for (uint64_t i = 0; i < count; ++i) nret += have[i];
   // real end of the data (if the range sticks out)

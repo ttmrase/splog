@@ -12,7 +12,7 @@ You analyze huge time-series logs from sensors and instruments (around 10 millio
 
 ## Data conventions
 - Indexes are 0-based and every range is half-open [start, end). One block = 4,096 points; block b is [b*4096, (b+1)*4096).
-- The "mainline" is the points the detector considered normal; "B" (detected_anomalies, is_anomaly=1 in zoom) is the points the detector separated as anomalies.
+- The "mainline" is the points the detector considered normal; "B" (detected_anomalies, is_anomaly=1 in zoom) is the points the detector separated as anomalies. Missing points (value "NaN") are not anomalies (is_anomaly=0).
 - series holds the source type, unit, name and time axis (time_axis). Read values as real values with their unit.
 - In files with a time axis, positions come with *_time (ISO 8601) and lengths with duration_s. Give the time together with the index in your answer. Do not compute times yourself; use the *_time the tools return. If you must compute the time of a zoom row, it is start_time + (index - start) * period_s, restarting from time_jump_in_range (its recorded real time) when present, as time_rule says. If times_approximate_from_index is present, times from that index on are approximate.
 

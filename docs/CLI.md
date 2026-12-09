@@ -68,7 +68,13 @@ Main fields:
 - Health: `status`, `valid_samples`, `expected_samples`, `a_crc_verified`,
   `corrupt_blocks`.
 - `detector`: `k`, `adaptive`, `sigma0_raw`, `sigma0_approx` (in value units), `M`,
-  `L`, `step_rule`, `rules` (detector rules, 1 or 2).
+  `L`, `step_rule`, `rules` (detector rules, 1 or 2). With `--adaptive`, `adaptive_note`
+  explains its sensitivity: the adaptive threshold follows the recent residual of the
+  extrapolation, which on steady noise is about 1.7 times the fixed threshold for the
+  same k. It suits signals whose noise level changes (spectra, day and night), but on a
+  flat series it misses small single-point spikes that the fixed threshold catches
+  (`--adaptive --k 5` is about as sensitive as the default on steady noise). When no
+  oscillation is found, the note suggests encoding without `--adaptive`.
 - `global`: mainline min, max and mean. Also the exact positions
   (`mainline_min_index`, `mainline_max_index`) and the run of identical values around
   them (`mainline_min_run`, `mainline_max_run`). `sustained_level`: the mainline
@@ -133,7 +139,8 @@ splog zoom <file> (--start i --count n | --center i --window w) [--json | --csv]
 ```
 
 The output contains rows `[index, value, is_anomaly]`. Float files add a `bits`
-column. With a time axis, the output adds `start_time`, `period_s` and `time_rule`,
+column. Missing points (value `NaN`) are not anomalies and have `is_anomaly` 0
+(since v0.4; as in `summary`). With a time axis, the output adds `start_time`, `period_s` and `time_rule`,
 and `time_jump_in_range` when a recorded jump falls inside the range. Corrupt blocks
 inside the range are listed, and their rows are omitted. For files that store every
 point's time (format v5), the JSON has `row_times` (the exact time of each row, in the

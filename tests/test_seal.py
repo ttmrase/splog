@@ -112,10 +112,23 @@ for name, t in PATS.items():
     check(v["seal"]["content_sha256_ok"] and v["seal"]["stats_match"], f"{name}: seal checks")
     o = v["order"]
     check(o["outliers"] == r["k"], f"{name}: outliers {o['outliers']} != minimal {r['k']}")
-    check(o["jumped_ahead"] == r["early"] and o["late"] == len(r["late"]), f"{name}: early/late split")
-    check(abs(o["max_lateness_s"] - max(r["late"], default=0) / 1e9) < 1e-9, f"{name}: max lateness")
+    # which minimal set is stored may differ from the classic choice (ties prefer points on the regular grid, v0.4):
+    # check that the listed set is minimal and valid, and that the split follows from it
+    R = {x["index"] for x in o.get("listed", [])}
+    M = None; early = 0; late = []; valid = True
+    for i, x in enumerate(t):
+        if i not in R:
+            if M is not None and x < M: valid = False
+            M = x; continue
+        if M is not None and x < M: late.append(M - x)
+        else: early += 1
+    check(valid, f"{name}: the times without the listed points never decrease")
+    check(o["jumped_ahead"] == early and o["late"] == len(late), f"{name}: early/late split")
+    check(abs(o["max_lateness_s"] - max(late, default=0) / 1e9) < 1e-9, f"{name}: max lateness")
     check(o["backward_steps"] == r["back"], f"{name}: backward steps")
-    check(o["outliers_beyond_tolerance"] == r["early"] + sum(1 for x in r["late"] if x > 8 * P), f"{name}: tolerance count")
+    check(o["outliers_beyond_tolerance"] == early + sum(1 for x in late if x > 8 * P), f"{name}: tolerance count")
+    if name == "late1pct":   # the points moved earlier are the ones listed, all as late
+        check(all(t[i] != T0 + i * P for i in R) and early == 0, f"late1pct: the moved points are listed as late ({early} early)")
     check(o["witness_ok"] and o["listed_all"] and len(o["listed"]) == r["k"], f"{name}: witness / list")
     fsha = hashlib.sha256(open(f5, "rb").read()).hexdigest()
     check(v["file_sha256"] == fsha, f"{name}: file_sha256")

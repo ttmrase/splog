@@ -226,6 +226,53 @@ src = open(w("lead_many.csv")).read().splitlines()
 check(len(dv) == len(src) and all(x.split(",")[-1] == "NaN" if not y.split(",")[-1] else float(x.split(",")[-1]) == float(y.split(",")[-1]) for x, y in zip(dv[1:], src[1:])), f"many gaps: decode returns every value ({len(dv)} lines)")
 check(len(got) < 3 * len(ref) + 5, f"many gaps: no flood of anomalies ({len(got)})")
 
+print("[10] second field report: missing points are not anomalies in zoom, trend pinning, order witness, adaptive note")
+# C: zoom shows missing points with is_anomaly 0 (summary does not count them either)
+z = js("zoom", w("gap.splg"), "--start", 0, "--count", 100000, "--json")
+nan_rows = [r for r in z["rows"] if r[1] == "NaN"]
+check(len(nan_rows) > 0 and all(r[-1] == 0 for r in nan_rows), f"missing points: is_anomaly 0 ({len(nan_rows)} rows)")
+zc = run("zoom", w("gap.splg"), "--start", 0, "--count", 100000, "--csv").stdout.decode().splitlines()
+check(all(l.endswith(",0") for l in zc if ",NaN," in l), "missing points: is_anomaly 0 in CSV too")
+# B: a short dip before the real step must not capture the segment
+rnd = random.Random(5)
+st = [48.2 + rnd.gauss(0, 0.15) if i < 1000 else 47.6 + rnd.gauss(0, 0.15) for i in range(3000)]
+for j in (976, 977, 978):
+    st[j] = 47.45
+write_vals("step_dip.csv", st)
+enc("step_dip.csv", "step_dip.splg", "--column", "value")
+sg = trends("step_dip.splg").get("segments") or []
+print(f"  step with an earlier dip: {[(g['start'], g['end']) for g in sg]}")
+check(len(sg) == 1 and 990 <= sg[0]["start"] <= 1000 and sg[0]["end"] <= 1010, f"step_dip: the segment is at the step ({sg})")
+check(all((g["level_after"] - g["level_before"]) * (1 if g["direction"] == "up" else -1) > 0 for g in sg), "levels agree with the direction")
+# D: three points an hour late in a regular 15-minute log are the late ones, not the correct points before them
+import datetime as dt
+t0 = dt.datetime(2026, 11, 5, 17, 30, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+def write_times(name, times):
+    with open(w(name), "w", newline="\n") as f:
+        f.write("time,value\n")
+        for i, t in enumerate(times):
+            f.write(f"{t.isoformat()},{10 + (i % 7) * 0.1:.2f}\n")
+tl = [t0 + dt.timedelta(minutes=15 * i) for i in range(200)]
+for i in (100, 101, 102):
+    tl[i] -= dt.timedelta(hours=1)
+write_times("late3.csv", tl)
+run("encode", w("late3.csv"), w("late3.splg"), "--keep-time", "--quiet")
+v = js("verify", w("late3.splg"))["order"]
+check(v["outliers"] == 3 and v["late"] == 3 and [x["index"] for x in v["listed"]] == [100, 101, 102], f"late points listed ({v.get('listed')})")
+tj = [t0 + dt.timedelta(minutes=15 * i) for i in range(200)]
+tj[50] += dt.timedelta(hours=3)
+write_times("ahead1.csv", tj)
+run("encode", w("ahead1.csv"), w("ahead1.splg"), "--keep-time", "--quiet")
+v = js("verify", w("ahead1.splg"))["order"]
+check(v["outliers"] == 1 and v["jumped_ahead"] == 1 and v["listed"][0]["index"] == 50, f"jump ahead still found ({v.get('listed')})")
+# A: adaptive files carry a note on their sensitivity
+flat = [round(-38.8 + rnd.gauss(0, 0.25), 2) for _ in range(3000)]
+write_vals("flat.csv", flat)
+enc("flat.csv", "flat_ad.splg", "--column", "value", "--adaptive")
+d = js("summary", w("flat_ad.splg"))["detector"]
+check("1.7x" in d.get("adaptive_note", "") and "without --adaptive" in d["adaptive_note"], f"adaptive note on a flat series ({d.get('adaptive_note')})")
+check("adaptive_note" not in js("summary", w("lead_ref.splg"))["detector"], "no note for the fixed threshold")
+
 print(f"{checks} checks")
 print("result: all passed" if not fails else f"result: {fails} FAILED")
 sys.exit(1 if fails else 0)

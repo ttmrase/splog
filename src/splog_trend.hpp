@@ -315,8 +315,20 @@ inline Result segments(const std::vector<Win>& wins, uint64_t W, double sig_pt, 
     const double lo = m[c.ca] * sg, hi = m[c.cb] * sg, D = hi - lo;
     bool anyf = false; for (double v : y) if (!std::isnan(v)) { anyf = true; break; }
     if (anyf && D > 0) {
-      size_t cidx = 0;
-      for (size_t i = 0; i < y.size(); ++i) if (!std::isnan(y[i]) && y[i] >= lo + 0.5 * D) { cidx = i; break; }
+      // the first crossing of 50% that holds for W/2 points (a short excursion before the real change must not
+      // capture the segment); if none holds, the first crossing as before
+      const double mid = lo + 0.5 * D;
+      const size_t hold = std::max<size_t>(1, W / 2);
+      size_t cidx = 0, first = SIZE_MAX;
+      bool found = false;
+      for (size_t i = 0; i < y.size() && !found; ++i) {
+        if (std::isnan(y[i]) || y[i] < mid) continue;
+        if (first == SIZE_MAX) first = i;
+        bool holds = true;
+        for (size_t j = i + 1; j < y.size() && j <= i + hold; ++j) if (!std::isnan(y[j]) && y[j] < mid) { holds = false; break; }
+        if (holds) { cidx = i; found = true; }
+      }
+      if (!found && first != SIZE_MAX) cidx = first;
       size_t bi = 0;
       for (size_t i = 0; i <= cidx && i < y.size(); ++i) if (!std::isnan(y[i]) && y[i] <= lo + 0.05 * D) bi = i;
       ps = a0 + bi;
