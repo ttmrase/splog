@@ -253,5 +253,81 @@ else:
                 check("temp.splg" in pr.messages[0].content.text, "sdk get_prompt")
     anyio.run(sdk)
 
+print("[7] detection channels (baseline / plateaus / drift) and error hints")
+def cli_summary(*a):
+    p = subprocess.run([SPLOG, "summary", *a], capture_output=True, cwd=root)
+    return p.stdout.decode("utf-8").strip()
+c = Client(); c.init()
+tools = {t["name"]: t for t in c.req("tools/list")["result"]["tools"]}
+sp = tools["splog_summary"]["inputSchema"]
+check({"baseline", "plateaus", "drift"} <= set(sp["properties"]) and sp["required"] == ["file", "top_events", "merge_gap"],
+      f"summary: optional channel arguments, required unchanged {sp['required']}")
+check(all("Example: {" in t["description"] for t in tools.values()), "every tool description carries an example call")
+base = ["temp_b.splg", "--top-events", "20", "--merge-gap", "0"]
+# without the channels: the same JSON as the CLI, and no channel sections (opt-in, as in the CLI)
+t0, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0})
+check(not e and t0 == cli_summary(*base), "summary without channels == CLI")
+g0 = json.loads(t0)["global"]
+check(not any(k in g0 for k in ("baseline", "plateaus", "drift")), "no channel sections unless asked")
+t1, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, "plateaus": False, "drift": "false", "baseline": ""})
+check(not e and t1 == t0, "false / empty channel arguments == no channels")
+# each channel alone and all three together: byte-identical to the CLI with the same file and options
+for args, cli in (({"baseline": "temp.splg"}, ["--baseline", "temp.splg"]), ({"plateaus": True}, ["--plateaus"]), ({"drift": True}, ["--drift"]),
+                  ({"baseline": "計測 2026/温度 ログ.splg", "plateaus": True, "drift": True}, ["--baseline", "計測 2026/温度 ログ.splg", "--plateaus", "--drift"])):
+    t, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, **args})
+    want = cli_summary(*base, *cli)
+    check(not e and t == want and json.loads(t) == json.loads(want), f"summary {args} == CLI {cli}")
+    g = json.loads(t)["global"] if not e else {}
+    for k, on in (("baseline", "baseline" in args), ("plateaus", args.get("plateaus")), ("drift", args.get("drift"))):
+        check((k in g) == bool(on), f"global.{k} present only when asked {args}")
+    if "baseline" in g:
+        check(g["baseline"]["state"] == "ok" and "intervals" in g["baseline"], f"baseline state {g['baseline'].get('state')}")
+check(root not in t and root.replace("\\", "\\\\") not in t, "data folder path hidden (channels)")
+# baseline obeys the same path rules as every file
+for bad in ("../outside.splg", outside, "計測 2026/../../outside.splg"):
+    t, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, "baseline": bad})
+    check(e and "outside" in t, f"baseline outside the data folder refused {bad!r}: {t[:100]}")
+t, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, "baseline": "nope.splg"})
+check(e and "not found" in t, "baseline missing")
+t, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, "baseline": 3})
+check(e and "baseline" in t, "baseline must be a string")
+t, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, "plateaus": "maybe"})
+check(e and "plateaus must be true or false" in t and "correct call" in t, f"bad boolean with hint {t[:200]}")
+# error replies show how to call the tool (the server keeps no state)
+t, e = c.tool("splog_zoom", {"file": "temp.splg", "start": 100, "end": 120})
+check(e and "count is required" in t and "unknown argument(s) end" in t and '"count": 21' in t, f"zoom end -> hint {t}")
+t, e = c.tool("splog_check", {"file": "temp.splg", "indices": [1, 2]})
+check(e and "the key is indexes" in t and '"indexes": [' in t, f"check indices -> hint {t}")
+t, e = c.tool("splog_check", {"file": "temp.splg", "indexes": 5})
+check(not e and json.loads(t)["points"][0]["index"] == 5, "check accepts a single integer")
+t, e = c.tool("splog_summary", {"file": "temp.splg", "top_events": "twenty", "merge_gap": 0})
+check(e and "top_events must be an integer" in t and "correct call" in t, f"summary bad int -> hint {t[:200]}")
+t, e = c.tool("splog_info", {"file": "missing.splg"})
+check(e and "not found" in t and "correct call" in t, "file not found -> hint")
+t, e = c.tool("splog_nope", {})
+check(e and "the tools are" in t, "unknown tool -> tool names")
+c.close()
+if os.name != "nt":
+    os.symlink(outside, os.path.join(root, "link.splg"))
+    c = Client(); c.init()
+    t, e = c.tool("splog_summary", {"file": "temp.splg", "top_events": 20, "merge_gap": 0, "baseline": "link.splg"})
+    check(e and "outside" in t, "baseline symlink pointing outside is refused")
+    c.close()
+    os.remove(os.path.join(root, "link.splg"))
+c = Client("--files", "temp.splg,temp_b.splg"); c.init()
+t, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, "baseline": "damaged.splg"})
+check(e and "unknown file" in t, "baseline outside --files refused")
+sp = [x for x in c.req("tools/list")["result"]["tools"] if x["name"] == "splog_summary"][0]["inputSchema"]["properties"]
+check(sp["baseline"].get("enum") == ["temp.splg", "temp_b.splg"], "baseline enum when restricted")
+t, e = c.tool("splog_zoom", {"file": "temp.splg", "start": 1})
+check(e and '"file": "temp.splg"' in t, f"hint uses the visible file names {t}")
+t, e = c.tool("splog_summary", {"file": "temp_b.splg", "top_events": 20, "merge_gap": 0, "baseline": "temp.splg"})
+check(not e and json.loads(t)["global"]["baseline"]["state"] == "ok", "baseline within --files")
+c.close()
+c = Client("--lang", "ja"); c.init()
+t, e = c.tool("splog_zoom", {"file": "temp.splg", "start": 1, "end": 5})
+check(e and "正しい呼び方の例" in t, "Japanese hint")
+c.close()
+
 print(f"result: {checks - fails} of {checks} passed" + (", all passed" if not fails else f", {fails} FAILED"))
 sys.exit(1 if fails else 0)

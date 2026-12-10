@@ -29,7 +29,7 @@ Python の標準ライブラリだけを使う。ツールが扱うファイル�
 """
 import argparse, fnmatch, json, locale, os, re, shutil, subprocess, sys, time
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
 MAX_ZOOM = 2000
 MAX_CHECK = 100
@@ -68,6 +68,42 @@ def pick_lang(cli):
 # ------------------------------------------------------------------ tool definitions
 def T(lang, en, ja):
     return ja if lang == "ja" else en
+
+
+# One correct call per tool. Shown in the tool descriptions and, with the visible file names, in error replies
+# (argument examples cut the tool-call errors of the regression runs from frequent to 1 in 419).
+EXAMPLES = {
+    "splog_list_files": [{"pattern": "*temp*"}],
+    "splog_info": [{"file": "a.splg"}],
+    "splog_summary": [{"file": "a.splg", "top_events": 20, "merge_gap": 0},
+                      {"file": "a.splg", "top_events": 20, "merge_gap": 0, "baseline": "normal.splg"},
+                      {"file": "a.splg", "top_events": 20, "merge_gap": 0, "plateaus": True, "drift": True}],
+    "splog_compare": [{"file_a": "a.splg", "file_b": "b.splg", "strict": False}],
+    "splog_zoom": [{"file": "a.splg", "start": 3976, "count": 21}],
+    "splog_check": [{"file": "a.splg", "indexes": [3986, 19184, 19500]}],
+    "splog_verify": [{"file": "a.splg"}],
+    "splog_encode": [{"input": "data.csv", "output": "data.splg"}],
+}
+
+
+def example_text(name, files=None):
+    """The examples of one tool as compact JSON; with files, the example file names become visible ones."""
+    out = []
+    for ex in EXAMPLES.get(name, []):
+        ex = dict(ex)
+        if files:
+            fs = sorted(files)
+            if "baseline" in ex and len(fs) < 2:
+                continue
+            for k, i in (("file", 0), ("file_a", 0), ("file_b", 1), ("baseline", 1)):
+                if k in ex:
+                    ex[k] = fs[min(i, len(fs) - 1)]
+        out.append(json.dumps(ex, ensure_ascii=False))
+    return " / ".join(out)
+
+
+def with_example(lang, name, desc):
+    return desc + T(lang, " Example: ", " 例: ") + example_text(name)
 
 
 def tool_defs(lang, files_enum=None, allow_write=False):
@@ -141,6 +177,11 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "notable_blocks: notable blocks with reasons (step-only blocks are left out because they duplicate step_candidates); "
                 "range_* / mean_* blocks carry min_index / max_index (first mainline point in that block with the min / max value). "
                 "With a time axis, positions also carry *_time (ISO 8601) and lengths duration_s. "
+                "Optional detection channels (only when asked for; without them the output is unchanged): baseline (a normal-operation log -> "
+                "global.baseline: windows whose median is outside the normal range, intervals with side, start, end, peak_median, beyond_range), "
+                "plateaus (-> global.plateaus: short level shifts that return, intervals with direction, start, end, level, level_around, score), "
+                "drift (-> global.drift: slow drifts out of the range of the first 20% of the file, intervals with direction, start, alarm, end, level_change). "
+                "These say that the level left a range, not why; check the ends with zoom. "
                 "Call this first.",
                 "1 本の splog ログ（最大数千万点）の全体像を返す。ブロックヘッダと異常ストリーム B を読み、sustained_level のために 1 回だけ順に展開する（1,000 万点で約 0.2 秒、出力は約 4,500 トークン）。"
                 "返り値（JSON）: status / valid_samples / expected_samples / corrupt_blocks（健全性）、detector（検出器の設定）、"
@@ -155,6 +196,10 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "step_candidates: index は新しい水準の最初の点、jump = value[index] − value[index−1]（index の点の値そのものではない）、level_shift = level_after − level_before（ステップから後 / 直前の 64 点の本線の中央値の差）、persistent = 水準が本当に変わった。"
                 "notable_blocks: 理由付きの目立つブロック（step だけのブロックは step_candidates と重複するので出ない）。range_* / mean_* のブロックには min_index / max_index（そのブロックの本線で min / max の値が最初に現れる点）が付く。"
                 "時間軸があれば、位置に *_time（ISO 8601）、長さに duration_s が付く。"
+                "任意の検出チャネル（依頼に当たるときだけ付ける。付けなければ出力は従来と同じ）: baseline（正常運転時のログ → global.baseline: 中央値が正常範囲の外に出た窓の区間。side、start、end、peak_median、beyond_range）、"
+                "plateaus（→ global.plateaus: 短い時間で戻る段差の区間。direction、start、end、level、level_around、score）、"
+                "drift（→ global.drift: ファイルの先頭 20% の範囲から外れていくゆっくりしたずれ。direction、start、alarm、end、level_change）。"
+                "どれも「水準が範囲を外れた」ことだけを示し、理由は示さない。端は zoom で確かめる。"
                 "まず最初にこれを呼ぶ。"),
             "inputSchema": {
                 "type": "object",
@@ -162,6 +207,13 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                     "file": file_p,
                     "top_events": {"type": "integer", "description": T(lang, "number of events in top_events (1-50, usually 20)", "top_events に出す事象の数（1〜50、普通は 20）")},
                     "merge_gap": {"type": "integer", "description": T(lang, "largest gap (points) at which anomalies count as one event; 0 = adjacent only (usually 0)", "異常点をひと塊とみなす最大の間隔（点）。0 は連続のみ（普通は 0）")},
+                    "baseline": fparam("optional: a log of normal operation in the data folder to compare with (same as the CLI's --baseline); "
+                                       "adds global.baseline. Example: \"normal.splg\"",
+                                       "任意: 比べる正常運転時のログ（データのフォルダ内。CLI の --baseline と同じ）。global.baseline が付く。例: \"normal.splg\""),
+                    "plateaus": {"type": "boolean", "description": T(lang, "optional: also look for short level shifts that return, about 4-40 points (same as --plateaus; adds global.plateaus; about 5 s for 10M points). Default false",
+                                                                     "任意: 数点〜40 点ほどで戻る短い段差も探す（--plateaus と同じ。global.plateaus が付く。1,000 万点で約 5 秒）。既定 false")},
+                    "drift": {"type": "boolean", "description": T(lang, "optional: also look for slow drifts out of the range of the first 20% of the file (same as --drift; adds global.drift). Default false",
+                                                                  "任意: ファイルの先頭 20% の範囲から外れていくゆっくりしたずれも探す（--drift と同じ。global.drift が付く）。既定 false")},
                 },
                 "required": ["file", "top_events", "merge_gap"],
                 "additionalProperties": False,
@@ -253,7 +305,8 @@ def tool_defs(lang, files_enum=None, allow_write=False):
             "name": "splog_verify",
             "title": T(lang, "Integrity, sealer and time order (format v5/v6)", "完全性・封印者・時刻の順序（形式 v5/v6）"),
             "description": T(lang,
-                "Checks a file's integrity, who sealed it and the order of its stored times. Reads every block and CRC. Format v6: follows "
+                "Checks a file's integrity, who sealed it and the order of its stored times. Call it when the user asks about tampering, origin, "
+                "integrity or trust, and once when splog_summary reports corrupt blocks; not in ordinary reading otherwise. Reads every block and CRC. Format v6: follows "
                 "the SHA-256 block chain (chain.status ok / broken with first_bad_block / incomplete), checks seal version 2 (seal_sha256_ok, "
                 "chain_head_ok, file_length_ok, block_count_ok, stats_match) and reports the sealer: sealer.identity (present / absent), "
                 "sealer.public_key_fingerprint, signature.status (unsigned / ok / mismatch / not_checked; ok only with verify_key, a public key "
@@ -265,7 +318,7 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "the data are right. Pass expect (a SHA-256 the user kept elsewhere) to detect a replaced file; without it a seal only shows "
                 "the file is self-consistent, so never call a file untampered unless expect matched. tolerance (e.g. 500ms) also counts the "
                 "outliers late by more than that.",
-                "ファイルの完全性、封印者、保存された時刻の順序を確かめる。全ブロックと CRC を読む。形式 v6 では SHA-256 のブロック連鎖をたどり（chain.status が ok / "
+                "ファイルの完全性、封印者、保存された時刻の順序を確かめる。利用者が改ざん・出自・完全性・信頼を聞いたときと、splog_summary に破損ブロックが出たとき（1 回）に呼ぶ。それ以外の通常の読解では呼ばない。全ブロックと CRC を読む。形式 v6 では SHA-256 のブロック連鎖をたどり（chain.status が ok / "
                 "broken（first_bad_block）/ incomplete）、封印 v2（seal_sha256_ok、chain_head_ok、file_length_ok、block_count_ok、stats_match）を確かめ、封印者を返す: "
                 "sealer.identity（present / absent）、sealer.public_key_fingerprint、signature.status（unsigned / ok / mismatch / not_checked。ok はユーザーが信頼する公開鍵 "
                 "verify_key を渡したときだけ）。形式 v5 は seal.content_sha256_ok。時刻列があれば順序の証人（order: outliers、jumped_ahead、late、max_lateness_s、"
@@ -323,12 +376,43 @@ def tool_defs(lang, files_enum=None, allow_write=False):
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         })
+    for t in tools:
+        t["description"] = with_example(lang, t["name"], t["description"])
     return tools
 
 
 # ------------------------------------------------------------------ server
 class ToolError(Exception):
     pass
+
+
+class ArgError(ToolError):
+    """A wrong argument: the reply also shows a correct call (the server keeps no state; retrying is up to the model)."""
+    pass
+
+
+def flag(a, key):
+    """Boolean argument; also accepts "true"/"false" strings and 0/1 (a bare string would otherwise count as true)."""
+    v = a.get(key)
+    if v is None or isinstance(v, bool):
+        return bool(v)
+    if isinstance(v, (int, float)) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str) and v.strip().lower() in ("true", "false", "1", "0", "yes", "no", ""):
+        return v.strip().lower() in ("true", "1", "yes")
+    raise ArgError(f"{key} must be true or false (got {json.dumps(v, ensure_ascii=False)})")
+
+
+def to_int(a, key, default=None):
+    v = a.get(key, default)
+    if isinstance(v, bool):
+        raise ArgError(f"{key} must be an integer (got {json.dumps(v)})")
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        if v is None:
+            raise ArgError(f"{key} is required (an integer)")
+        raise ArgError(f"{key} must be an integer (got {json.dumps(v, ensure_ascii=False)})")
 
 
 class Server:
@@ -358,7 +442,7 @@ class Server:
 
     def resolve(self, name, must_exist=True, check_only=True):
         if not isinstance(name, str) or not name.strip():
-            raise ToolError(self._t("a file name is required", "ファイル名が要ります"))
+            raise ArgError(self._t("a file name is required", "ファイル名が要ります"))
         name = name.strip()
         p = name if os.path.isabs(name) else os.path.join(self.root, name)
         real = os.path.realpath(p)
@@ -367,13 +451,13 @@ class Server:
         except ValueError:   # different drives on Windows
             inside = False
         if not inside:
-            raise ToolError(self._t(f"'{name}' is outside the data folder; only files inside it can be used",
+            raise ArgError(self._t(f"'{name}' is outside the data folder; only files inside it can be used",
                                     f"'{name}' はデータのフォルダの外です。フォルダの中のファイルだけを使えます"))
         if check_only and self.only is not None and self.rel(real) not in self.only:
-            raise ToolError(self._t(f"unknown file '{name}'. available: {self.only}", f"知らないファイルです: '{name}'。使えるのは {self.only}"))
+            raise ArgError(self._t(f"unknown file '{name}'. available: {self.only}", f"知らないファイルです: '{name}'。使えるのは {self.only}"))
         if must_exist and not os.path.isfile(real):
             hint = self._t("use splog_list_files to see the files", "splog_list_files でファイルを確かめてください")
-            raise ToolError(self._t(f"file not found: '{name}' ({hint})", f"ファイルがありません: '{name}'（{hint}）"))
+            raise ArgError(self._t(f"file not found: '{name}' ({hint})", f"ファイルがありません: '{name}'（{hint}）"))
         return real
 
     def visible_files(self, include_inputs=False, pattern="*"):
@@ -441,20 +525,29 @@ class Server:
         if name == "splog_info":
             args = ["info", self.resolve(a.get("file"))]
         elif name == "splog_summary":
-            te = max(1, min(50, int(a.get("top_events", 20))))
-            mg = max(0, min(100000, int(a.get("merge_gap", 0))))
+            te = max(1, min(50, to_int(a, "top_events", 20)))
+            mg = max(0, min(100000, to_int(a, "merge_gap", 0)))
             args = ["summary", self.resolve(a.get("file")), "--top-events", str(te), "--merge-gap", str(mg)]
+            # detection channels (opt-in, same as the CLI; without them the output is byte-identical to before)
+            bl = a.get("baseline")
+            if bl not in (None, ""):
+                if not isinstance(bl, str):
+                    raise ArgError("baseline must be a file name (a string)")
+                args += ["--baseline", self.resolve(bl)]   # the same path rules as every other file: inside --root (and --files)
+            if flag(a, "plateaus"):
+                args.append("--plateaus")
+            if flag(a, "drift"):
+                args.append("--drift")
         elif name == "splog_compare":
             args = ["compare", self.resolve(a.get("file_a")), self.resolve(a.get("file_b"))]
-            if a.get("strict"):
+            if flag(a, "strict"):
                 args.append("--strict")
         elif name == "splog_zoom":
-            try:
-                st, cnt = int(a.get("start")), int(a.get("count"))
-            except (TypeError, ValueError):
-                raise ToolError("start and count must be integers")
+            if "count" not in a and "end" in a:
+                raise ArgError("count is required: the number of points (there is no end argument; count = end - start)")
+            st, cnt = to_int(a, "start"), to_int(a, "count")
             if st < 0 or cnt < 1 or cnt > MAX_ZOOM:
-                raise ToolError(f"start must be >= 0 and count must be 1..{MAX_ZOOM} (got start={st}, count={cnt}). Zoom into a smaller window.")
+                raise ArgError(f"start must be >= 0 and count must be 1..{MAX_ZOOM} (got start={st}, count={cnt}). Zoom into a smaller window.")
             args = ["zoom", self.resolve(a.get("file")), "--start", str(st), "--count", str(cnt)]
         elif name == "splog_check":
             return self.check(a)
@@ -464,27 +557,24 @@ class Server:
             if ex not in (None, ""):
                 ex = str(ex).strip()
                 if not re.fullmatch(r"[0-9A-Fa-f]{64}", ex):
-                    raise ToolError("expect must be a SHA-256 in hex (64 characters)")
+                    raise ArgError("expect must be a SHA-256 in hex (64 characters)")
                 args += ["--expect", ex]
             tol = a.get("tolerance")
             if tol not in (None, ""):
                 if not re.fullmatch(r"[0-9.]+(ns|us|ms|s|min|h)?", str(tol)):
-                    raise ToolError("tolerance must look like 500ms, 2s or 1min")
+                    raise ArgError("tolerance must look like 500ms, 2s or 1min")
                 args += ["--tolerance", str(tol)]
-            try:
-                n = int(a.get("list", 20))
-            except (TypeError, ValueError):
-                raise ToolError("list must be an integer")
+            n = to_int(a, "list", 20)
             args += ["--list", str(max(0, min(MAX_VERIFY_LIST, n)))]
             vk = a.get("verify_key")
             if vk not in (None, ""):
                 if not str(vk).strip().lower().endswith(".pub"):
-                    raise ToolError("verify_key must be a public key file (.pub)")
+                    raise ArgError("verify_key must be a public key file (.pub)")
                 args += ["--verify-key", self.resolve(vk, check_only=False)]
         elif name == "splog_encode" and self.allow_write:
             return self.encode(a)
         else:
-            raise ToolError(f"unknown tool {name}")
+            raise ArgError(f"unknown tool {name}")
         rc, out, err, ms = self.run(args)
         # exit code 1 (truncated/corrupt), 3 (compare --strict mismatch), 4 (verify partial) and 5 (verify nonconforming)
         # still print JSON; only 2 is an error
@@ -494,14 +584,22 @@ class Server:
 
     def check(self, a):
         idx = a.get("indexes")
+        if idx is None:
+            for k in ("indices", "index", "points", "idx"):
+                if k in a:
+                    raise ArgError(f"the key is indexes (not {k}): a list of 1..{MAX_CHECK} integers")
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            idx = [idx]
         if not isinstance(idx, list) or not idx or len(idx) > MAX_CHECK:
-            raise ToolError(f"indexes must be a list of 1..{MAX_CHECK} integers")
+            raise ArgError(f"indexes must be a list of 1..{MAX_CHECK} integers")
         try:
+            if any(isinstance(i, bool) for i in idx):
+                raise ValueError
             want = sorted({int(i) for i in idx})
         except (TypeError, ValueError):
-            raise ToolError("indexes must be integers")
+            raise ArgError("indexes must be integers")
         if want[0] < 0:
-            raise ToolError("indexes must be >= 0")
+            raise ArgError("indexes must be >= 0")
         path = self.resolve(a.get("file"))
         got = {}
         i = 0
@@ -557,6 +655,25 @@ class Server:
             self.only = sorted(set(self.only) | {self.rel(dst)})
         return text, False
 
+    # ---- error hints
+    def hint(self, name, args):
+        """How to call the tool correctly: unknown argument names and one or more correct calls (with visible file names)."""
+        defs = {t["name"]: t for t in tool_defs(self.lang, self.only, self.allow_write)}
+        if name not in defs:
+            return self._t(f"\nhint: the tools are {', '.join(sorted(defs))}", f"\nヒント: ツールは {', '.join(sorted(defs))}")
+        props = defs[name]["inputSchema"].get("properties", {})
+        req = defs[name]["inputSchema"].get("required", [])
+        extra = sorted(k for k in (args if isinstance(args, dict) else {}) if k not in props)
+        lines = []
+        if extra:
+            lines.append(self._t(f"unknown argument(s) {', '.join(extra)}; the arguments are {', '.join(props)} (required: {', '.join(req) or 'none'})",
+                                 f"知らない引数 {', '.join(extra)}。引数は {', '.join(props)}（必須: {', '.join(req) or 'なし'}）"))
+        files = None
+        if self.only:
+            files = self.only
+        lines.append(self._t("correct call: ", "正しい呼び方の例: ") + example_text(name, files))
+        return "\n" + self._t("hint: ", "ヒント: ") + "\n".join(lines)
+
     # ---- prompts
     def prompts(self):
         return [{
@@ -608,12 +725,15 @@ class Server:
                 res = {"tools": tool_defs(self.lang, enum, self.allow_write)}
             elif method == "tools/call":
                 name = params.get("name")
+                args = params.get("arguments") or {}
                 try:
-                    text, is_err = self.call(name, params.get("arguments") or {})
+                    text, is_err = self.call(name, args)
+                except ArgError as e:
+                    text, is_err = f"error: {e}" + self.hint(name, args), True
                 except ToolError as e:
                     text, is_err = f"error: {e}", True
                 except (TypeError, ValueError) as e:
-                    text, is_err = f"error: bad arguments: {e}", True
+                    text, is_err = f"error: bad arguments: {e}" + self.hint(name, args), True
                 res = {"content": [{"type": "text", "text": text}], "isError": is_err}
             elif method == "prompts/list":
                 res = {"prompts": self.prompts()}
