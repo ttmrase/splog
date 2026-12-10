@@ -66,7 +66,7 @@ further down to find the value column.
 ```
 splog summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N]
                      [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a]
-                     [--baseline normal.splog] [--plateaus]
+                     [--baseline normal.splog] [--plateaus] [--drift]
 ```
 
 Main fields:
@@ -131,6 +131,21 @@ Main fields:
   `intervals_total` counts all. On server-type metrics it can report dozens of intervals per
   file; the shown 12 are the strongest. Costs about 5 s for 10M points (4 threads) and 8 bytes
   of memory per point.
+  `drift` (only with `--drift`; the rest of the output does not change): slow drifts (a
+  leak, wear) out of the normal range, flagged near where they start. Windows of
+  Wd = max(16, W / 4) points; the first 20% of the windows (at least 16) are the reference:
+  range `[low, high]` = their medians with the lowest and highest 1% set aside, `margin` =
+  0.1 x (high - low). Two CUSUMs add up how far window medians go past `high + margin` or
+  below `low - margin`, in units of `noise` (the noise of a window median, at least one int32
+  step and the smallest gap between distinct reference medians). `intervals` (largest 12 by
+  `peak`, in index order): `{direction, start, alarm, end, length, times, level_change,
+  peak}`; `start` = where the sum left 0, `alarm` = where it passed `threshold` (5), `end` =
+  where it came back to 0 (or the end of the file), `level_change` = median of the window
+  medians in the second half of the interval - `reference_level`. `state` is `ok` or
+  `too_short`. The reference must cover the normal variation: on a daily cycle a drift
+  leaves the range near each peak, so it shows as one interval per day, and a file that
+  starts at night flags the first afternoon. A drift that stays inside the range is not
+  reported. Costs one more sequential read (about 0.2 s for 10M points).
 - `missing`: missing values (NaN). `count`, `runs`, and `missing_runs` (longest 20,
   in index order): `{start, end, length, start_time, duration_s, before, after,
   change}`. `before` / `after` are the mainline medians of up to 64 points just

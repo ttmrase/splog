@@ -290,6 +290,7 @@ struct Opt {
   bool all_blocks = false, all_events = false, verify_a = true, strict = false, timing = false;
   std::string baseline;   // summary --baseline: a normal-operation splog file whose range of window medians is compared
   bool plateaus = false;  // summary --plateaus: short level shifts that return (see plateau_scan)
+  bool drift = false;     // summary --drift: slow drifts out of the range of the start of the file (see drift_scan)
 };
 
 struct CorruptRec { uint64_t block, start; int64_t end; Fail reason; };
@@ -371,6 +372,14 @@ struct Analysis {
     struct Iv { uint64_t s, e; double score, level, around; bool up; };
     std::vector<Iv> iv; size_t total = 0;
   } pl;
+  // summary --drift (see drift_scan)
+  struct Drift {
+    bool asked = false, ok = false;
+    uint64_t W = 0, ref_windows = 0;
+    double lo = NAN, hi = NAN, margin = NAN, noise = NAN, ref_level = NAN;
+    struct Iv { uint64_t s, alarm, e; bool up; double peak, change; };
+    std::vector<Iv> iv; size_t total = 0;
+  } dr;
   // trend segments (splog_trend.hpp) and, per segment, the levels just outside it, anomaly clusters and missing points inside
   splog_trend::Result trend;
   struct TrendInfo { double before = NAN, after = NAN; uint64_t spikes = 0, missing = 0; };
@@ -1067,6 +1076,101 @@ static void plateau_scan(Analysis& a, StreamDecoder& sd) {
   P.iv = std::move(all);
 }
 
+// summary --drift: slow drifts (a leak, wear) out of the normal range, flagged close to where they start.
+// Windows of Wd = max(16, W/4) points (W as in sustained_level), median of all finite values (windows with fewer than
+// Wd/2 are skipped and leave the sums as they are). Reference = the first 20% of the windows (at least 16): range
+// [lo, hi] = their medians with the lowest and highest 1% set aside, margin M = 0.1 x (hi - lo). sigma = noise of a
+// window median (quarters 1+4 vs 2+3 over all windows, as for --baseline), at least one int32 step and at least the
+// smallest gap between distinct reference medians (counts stored with decimals). Two CUSUMs add up
+// only the distance beyond the range: S+ = max(0, S+ + (m - hi - M)/sigma - 0.5), S- likewise below lo - M.
+// An interval starts where S left 0, alarm = where it first passed kDrH, and it ends where S is back at 0 (or the end).
+// A mean-shift CUSUM from the reference median was tried first and rejected (two-state and daily signals fire); kDrH
+// was chosen on synthetic development data only.
+static constexpr double kDrH = 5.0, kDrTrim = 0.01, kDrMargin = 0.1, kDrRef = 0.2;
+static constexpr size_t kDrShow = 12;
+static void drift_scan(Analysis& a, StreamDecoder& sd) {
+  auto& D = a.dr;
+  D.asked = true;
+  const uint64_t n = a.seen;
+  const uint64_t W = std::min<uint64_t>(4096, std::max<uint64_t>(16, n / 256)), Wd = std::max<uint64_t>(16, W / 4), q = Wd / 4;
+  D.W = Wd;
+  const uint64_t nw = n / Wd;
+  std::vector<double> meds(nw, NAN), dq, v, qa, qb;
+  auto umed = [](std::vector<double>& x) { std::nth_element(x.begin(), x.begin() + x.size() / 2, x.end()); return x[x.size() / 2]; };
+  uint64_t cur = UINT64_MAX;
+  auto flush = [&]() {
+    if (cur != UINT64_MAX && cur < nw && v.size() * 2 >= Wd) {
+      meds[cur] = umed(v);
+      if (!qa.empty() && !qb.empty()) dq.push_back(umed(qa) - umed(qb));
+    }
+    v.clear(); qa.clear(); qb.clear();
+  };
+  sd.set_corrupt_handler(on_corrupt_noop, nullptr);
+  sd.decode_blocks([&](uint64_t base, const uint32_t* vals, uint32_t m) {
+    for (uint32_t i = 0; i < m; ++i) {
+      const uint64_t at = base + i, w = at / Wd;
+      if (w != cur) { flush(); cur = w; }
+      const double x = raw_value(vals[i], a.fi.dtype);
+      if (!std::isfinite(x)) continue;
+      v.push_back(x);
+      const uint64_t j = at % Wd;
+      (j < q || j >= Wd - q ? qa : qb).push_back(x);
+    }
+  });
+  flush();
+  const uint64_t nref = std::max<uint64_t>(16, static_cast<uint64_t>(kDrRef * static_cast<double>(nw)));
+  std::vector<double> ref;
+  for (uint64_t j = 0; j < nref && j < nw; ++j) if (!std::isnan(meds[j])) ref.push_back(meds[j]);
+  if (nw < nref || ref.size() < 16) return;
+  D.ref_windows = nref;
+  D.ref_level = umed(ref);
+  std::sort(ref.begin(), ref.end());
+  const size_t k = static_cast<size_t>(kDrTrim * static_cast<double>(ref.size()));
+  D.lo = ref[k]; D.hi = ref[ref.size() - 1 - k];
+  D.margin = kDrMargin * (D.hi - D.lo);
+  double s2 = 0;
+  if (!dq.empty()) {
+    const double md = umed(dq);
+    for (auto& x : dq) x = std::fabs(x - md);
+    s2 = umed(dq) * 1.4826 / 2;
+  }
+  double gap = 0;   // smallest positive gap between distinct reference medians: medians of counts move in whole steps
+  for (size_t i = 1; i < ref.size(); ++i) if (ref[i] > ref[i - 1] && (gap == 0 || ref[i] - ref[i - 1] < gap)) gap = ref[i] - ref[i - 1];
+  D.noise = std::max({s2, a.fi.dtype == DType::I32 ? 1.0 : 0.0, gap});
+  if (!(D.noise > 0)) return;
+  D.ok = true;
+  std::vector<Analysis::Drift::Iv> all;
+  std::vector<double> tmp;
+  auto change = [&](uint64_t j0, uint64_t j1) {   // median of the window medians in the second half of [j0, j1) - reference level
+    tmp.clear();
+    for (uint64_t j = j0 + (j1 - j0) / 2; j < j1; ++j) if (!std::isnan(meds[j])) tmp.push_back(meds[j]);
+    return tmp.empty() ? NAN : umed(tmp) - D.ref_level;
+  };
+  for (int sgn : {1, -1}) {
+    double S = 0, peak = 0;
+    uint64_t st = UINT64_MAX, al = UINT64_MAX;
+    for (uint64_t j = 0; j < nw; ++j) {
+      const double m = meds[j];
+      if (std::isnan(m)) continue;
+      const double z = sgn > 0 ? (m - D.hi - D.margin) / D.noise : (D.lo - D.margin - m) / D.noise;
+      S = std::max(0.0, S + z - 0.5);
+      if (S > 0 && st == UINT64_MAX) st = j;
+      if (S > kDrH && al == UINT64_MAX) al = j;
+      if (S > peak) peak = S;
+      if (S == 0) {
+        if (al != UINT64_MAX) all.push_back({st * Wd, al * Wd, j * Wd, sgn > 0, peak, change(st, j)});
+        st = al = UINT64_MAX; peak = 0;
+      }
+    }
+    if (al != UINT64_MAX) all.push_back({st * Wd, al * Wd, nw * Wd, sgn > 0, peak, change(st, nw)});
+  }
+  D.total = all.size();
+  std::stable_sort(all.begin(), all.end(), [](const auto& x, const auto& y) { return x.peak > y.peak; });
+  if (all.size() > kDrShow) all.resize(kDrShow);
+  std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) { return x.s != y.s ? x.s < y.s : x.up > y.up; });
+  D.iv = std::move(all);
+}
+
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
   const DType dt = a.fi.dtype;
   // 0. local levels around step candidates and missing runs (decompresses at most 2 x 64 points each)
@@ -1084,6 +1188,7 @@ static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const B
   // 0b. lowest / highest sustained level (window medians of the mainline; decompresses the readable data once)
   sustained_levels(a, sd, idx);
   if (opt.plateaus) plateau_scan(a, sd);   // only with --plateaus
+  if (opt.drift) drift_scan(a, sd);         // only with --drift
   // 1. stuck-value candidates and their positions (scan B once more; a few ms for 10M points)
   auto sv = stuck_values(a, 5);
   for (auto& x : sv) { StuckInfo si{}; si.raw = x.raw; si.count = x.count; si.first = UINT64_MAX; a.stuck.push_back(si); }
@@ -1301,6 +1406,30 @@ static void put_plateaus(Out& o, const Analysis& a) {
   o.raw("]}");
 }
 
+// summary --drift (see drift_scan). Only written when --drift is given
+static void put_drift(Out& o, const Analysis& a) {
+  const auto& D = a.dr;
+  o.f(",\"drift\":{\"note\":\"slow drifts out of the range of the first 20%% of the file (reference): CUSUM of how far %" PRIu64 "-point window medians go past the range + margin, in units of the noise of a window median. start = where the sum left 0, alarm = where it passed %g, end = where it came back to 0. A drift that stays inside the reference range is not reported. Check with zoom\",\"state\":\"%s\",\"window\":%" PRIu64,
+      D.W, kDrH, D.ok ? "ok" : "too_short", D.W);
+  if (!D.ok) { o.raw("}"); return; }
+  o.f(",\"reference_windows\":%" PRIu64 ",\"reference_level\":", D.ref_windows); put_level(o, a, D.ref_level);
+  o.raw(",\"low\":"); put_level(o, a, D.lo);
+  o.raw(",\"high\":"); put_level(o, a, D.hi);
+  o.raw(",\"margin\":"); put_level(o, a, D.margin);
+  o.raw(",\"noise\":"); put_level(o, a, D.noise);
+  o.f(",\"threshold\":%g,\"intervals_total\":%zu,\"intervals_shown\":%zu,\"intervals\":[", kDrH, D.total, D.iv.size());
+  for (size_t i = 0; i < D.iv.size(); ++i) {
+    const auto& x = D.iv[i];
+    if (i) o.raw(",");
+    o.f("{\"direction\":\"%s\",\"start\":%" PRIu64 ",\"alarm\":%" PRIu64 ",\"end\":%" PRIu64 ",\"length\":%" PRIu64, x.up ? "up" : "down", x.s, x.alarm, x.e, x.e - x.s);
+    a.ta.put(o, "start_time", x.s); a.ta.put(o, "alarm_time", x.alarm); a.ta.put(o, "end_time", x.e - 1); a.ta.put_dur(o, "duration_s", x.e - x.s);
+    o.raw(",\"level_change\":"); put_level(o, a, x.change);
+    o.raw(",\"peak\":"); o.num(std::round(x.peak * 10) / 10);
+    o.raw("}");
+  }
+  o.raw("]}");
+}
+
 static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   const DType dt = a.fi.dtype;
   o.raw("{\"schema_version\":1,\"command\":\"summary\",\"file\":"); o.str(a.path);
@@ -1400,6 +1529,7 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   }
   if (a.bl.asked) put_baseline(o, a);
   if (a.pl.asked) put_plateaus(o, a);
+  if (a.dr.asked) put_drift(o, a);
   o.raw("}");
   put_missing(o, a);
   // detected_anomalies
@@ -2404,7 +2534,7 @@ static int anchor_cmd(const std::string& path, const VerifyOpt& opt, StreamDecod
 static void usage() {
   std::fprintf(stderr,
                "usage:\n"
-               "  splog-cli summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N] [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a] [--timing] [--baseline normal.splog] [--plateaus]\n"
+               "  splog-cli summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N] [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a] [--timing] [--baseline normal.splog] [--plateaus] [--drift]\n"
                "  splog-cli compare <a> <b> [--strict] [--merge-gap n] [--no-verify-a] [--timing]\n"
                "  splog-cli zoom <file> (--start i --count n | --center i --window w) [--json|--csv] [--timing]\n"
                "  splog-cli decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
@@ -2455,6 +2585,7 @@ int main(int argc0, char** argv0) {
     else if (a == "--no-verify-a") opt.verify_a = false;
     else if (a == "--strict") opt.strict = true;
     else if (a == "--plateaus") opt.plateaus = true;
+    else if (a == "--drift") opt.drift = true;
     else if (a == "--baseline") { if (i + 1 >= argc) { usage(); return 2; } opt.baseline = argv[++i]; }
     else if (a == "--timing") opt.timing = true;
     else if (a == "--start") { start = next(); has_start = true; }

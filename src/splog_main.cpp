@@ -44,7 +44,7 @@ static void help() {
       "                                [--period 300s|360Hz] [--start ISO8601] [--unit U] [--name N] [--allow-lossy] ...\n"
       "                                [--keep-time] [--seal] [--key KEY.key] [--sign] [--series ID --state FILE] [--version 4]\n"
       "                                (format v6 by default: SHA-256 block chain and the sealer key; --version 4 writes the old format)\n"
-      "  splog summary <file>          [--top-events N] [--all-blocks] [--merge-gap n] [--baseline normal.splog] [--plateaus] ...\n"
+      "  splog summary <file>          [--top-events N] [--all-blocks] [--merge-gap n] [--baseline normal.splog] [--plateaus] [--drift] ...\n"
       "  splog compare <a> <b>         [--strict] ...\n"
       "  splog zoom    <file>          (--start i --count n | --center i --window w) [--json|--csv]\n"
       "  splog decode  <file>          [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"

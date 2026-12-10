@@ -33,6 +33,7 @@ splog encode 温度ログ.csv 温度ログ.splg          # 時刻の列と単位
 splog summary 温度ログ.splg                       # 健全性、異常の統計と位置（JSON）
 splog summary 温度ログ.splg --baseline 正常時.splg   # 正常時のログの範囲を外れた区間も出す
 splog summary 温度ログ.splg --plateaus               # 4〜40 点ほどで戻る短い水準ずれも出す
+splog summary 温度ログ.splg --drift                  # 最初の範囲から外れていくゆっくりした漂移も出す
 splog zoom 温度ログ.splg --center 12345 --window 20
 splog decode 温度ログ.splg --out 戻し.csv          # CSV の文字列と同じ値に戻る
 ```
