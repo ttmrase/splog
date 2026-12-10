@@ -55,6 +55,40 @@ splog zoom temperature.splg --center 12345 --window 20
 splog decode temperature.splg --out restored.csv
 ```
 
+## Workbench in the browser (splog gui)
+
+```sh
+splog gui            # the current folder is the work folder
+splog gui D:\logs    # or name one; --port N, --no-browser
+```
+
+`splog gui` serves a small web page from the splog executable itself and opens it in
+your browser. It listens on 127.0.0.1 only, the address carries a random token for
+this run, and nothing is sent anywhere else. There is nothing to install: the page is
+inside the executable.
+
+- **Import:** drop CSV / TSV files or whole folders and encode them in one go. Each file
+  shows its result. A refused lossy conversion (exit 3) shows the reason and a button
+  that allows the change for that file only; nothing is ever made lossy silently. When
+  the CLI stops on a file (for example columns it cannot pick, or missing values), you
+  can choose the value and time columns, or `--allow-missing`, and encode it again.
+  The defaults are the CLI's.
+- **Library:** the splog files in the work folder with points, period, anomalies,
+  missing values, corrupt blocks and format version; search by name, sort by anomalies
+  or date.
+- **Viewer:** a chart that stays interactive for 10 million points (block summaries
+  when zoomed out, the real points when zoomed in), anomalies as markers, missing runs
+  and unreadable blocks as bands, top events linked to the chart, and the optional
+  `--baseline` / `--plateaus` / `--drift` channels drawn as intervals. Save the whole
+  file or the shown range as CSV.
+- **Verify:** the only screen that shows the proof: verdict, hash chain, sealer and
+  signature, order witness, `--expect`, and folders with missing series numbers.
+- **Settings:** the default sealer key's fingerprint (making keys is the CLI's job).
+
+Every number on the page is the JSON of `splog summary`, `zoom`, `info`, `verify` (or
+the `encode` report), run by the same executable: the page and the CLI cannot disagree.
+See [docs/CLI.md](docs/CLI.md#gui).
+
 ## Input
 
 | Input | How |
@@ -96,6 +130,7 @@ splog decode temperature.splg --out restored.csv
 | `splog anchor <file>` | one JSON line to keep elsewhere, for `verify --anchor` |
 | `splog keygen <name>` | a sealer key pair `<name>.key` / `<name>.pub` |
 | `splog info <file>` | JSON from the file header only (instant) |
+| `splog gui [folder]` | the local workbench in the browser (see above) |
 
 Every position in the output is a 0-based index. Ranges are half-open
 `[start, end)`. When the file has a time axis, splog adds `*_time` (ISO 8601) and

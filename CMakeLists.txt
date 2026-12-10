@@ -79,10 +79,29 @@ if(WIN32)
   list(APPEND SPLOG_LIBS shell32 bcrypt)
 endif()
 
+# The web workbench (splog gui): the page in gui/ is embedded into the executable as byte arrays
+set(SPLOG_GUIDIR "${CMAKE_CURRENT_SOURCE_DIR}/gui")
+set(SPLOG_GUI_ASSETS "${CMAKE_CURRENT_BINARY_DIR}/generated/splog_gui_assets.hpp")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_executable(splog_embed_gui "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_gui.cpp")
+add_custom_command(
+  OUTPUT "${SPLOG_GUI_ASSETS}"
+  COMMAND splog_embed_gui "${SPLOG_GUIDIR}" "${SPLOG_GUI_ASSETS}"
+  DEPENDS splog_embed_gui "${SPLOG_GUIDIR}/index.html" "${SPLOG_GUIDIR}/app.js" "${SPLOG_GUIDIR}/app.css"
+  COMMENT "Embedding the splog gui page")
+
 # The single tool
-add_executable(splog "${SPLOG_SRC}/splog_main.cpp" "${SPLOG_SRC}/splog_enc.cpp" "${SPLOG_SRC}/splog_cli.cpp")
+add_executable(splog "${SPLOG_SRC}/splog_main.cpp" "${SPLOG_SRC}/splog_enc.cpp" "${SPLOG_SRC}/splog_cli.cpp"
+               "${SPLOG_SRC}/splog_gui.cpp" "${SPLOG_GUI_ASSETS}")
 target_compile_definitions(splog PRIVATE SPLOG_EMBED SPLOG_VERSION="${PROJECT_VERSION}")
+# cpp-httplib (MIT, header only; see THIRD_PARTY_NOTICES.md) and the generated page
+target_include_directories(splog PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/httplib" "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(splog PRIVATE ${SPLOG_LIBS})
+if(WIN32)
+  target_link_libraries(splog PRIVATE ws2_32)
+  # cpp-httplib needs Windows 10 or later
+  target_compile_definitions(splog PRIVATE _WIN32_WINNT=0x0A00)
+endif()
 install(TARGETS splog RUNTIME DESTINATION bin)
 
 if(SPLOG_LEGACY)
@@ -130,6 +149,10 @@ if(SPLOG_TESTS)
     add_test(NAME drift COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_drift.py"
              $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/drifttest")
     set_tests_properties(drift PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
+    # splog gui: the local web workbench's API; acceptance 1, 3, 4 and the API side of 5 (standard library only)
+    add_test(NAME gui COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_gui.py"
+             $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/guitest")
+    set_tests_properties(gui PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
     # format v5: time stream, order witness, seal, splog verify (standard library only)
     add_test(NAME seal COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_seal.py"
              $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/sealtest")
