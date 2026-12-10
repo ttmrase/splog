@@ -173,7 +173,7 @@ try:
     st, r, _ = http("/api/encode?" + q(id=uid, column=2, no_time=1), "POST")
     check(r["exit"] == 0 and r["output"] == "f095 (2).splg" and "--column 2" in r["options"], f"chosen column, free name: {r}")
     st, h, _ = http("/api/head?" + q(id=results["f023.csv"][0]))
-    check(h["text"].startswith("a;b\n"), f"head for the column chooser: {h}")
+    check(h["text"].replace("\r\n", "\n").startswith("a;b\nfoo;bar\n"), f"head for the column chooser: {h}")
 
     # ---- library and viewer data = the CLI's JSON, byte for byte
     st, lib, _ = http("/api/library")
@@ -189,7 +189,9 @@ try:
                        ("/api/info?" + q(f="f000.splg"), ["info", f0])):
         st, r, _ = http(path)
         rc, out, _ = cli(*args)
-        check(st == 200 and r["exit"] == rc and r["result"] == json.loads(out), f"same JSON as the CLI: {args[0]} {args[2:]}")
+        a, b = dict(r["result"] or {}), json.loads(out)
+        a.pop("file", None); b.pop("file", None)   # the path as given (the GUI passes its absolute form)
+        check(st == 200 and r["exit"] == rc and a == b, f"same JSON as the CLI: {args[0]} {args[2:]}")
     st, csv, hd = http("/api/decode?" + q(f="f000.splg", t=TOKEN), token=False, raw=True)
     rc, _, _ = cli("decode", f0, "--format", "csv", "--out", os.path.join(WORK, "d.csv"))
     check(st == 200 and csv == open(os.path.join(WORK, "d.csv"), "rb").read() and "attachment" in hd.get("Content-Disposition", ""), "decode = CLI decode")
