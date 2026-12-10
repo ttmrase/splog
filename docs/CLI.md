@@ -66,6 +66,7 @@ further down to find the value column.
 ```
 splog summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N]
                      [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a]
+                     [--baseline normal.splog] [--plateaus] [--drift]
 ```
 
 Main fields:
@@ -103,6 +104,48 @@ Main fields:
   up-and-down (for example a daily cycle) is reported once as `oscillation`
   `{start, end, period_points, period_s, cycles, amplitude}` and removed before the
   segments are searched. `no_trend: true` when the medians vary less than 10x their noise.
+  `baseline` (only with `--baseline`; the rest of the output does not change): compares
+  the same window medians with a log of normal operation. The baseline file is cut into
+  windows of the same W; its range `[low, high]` is the window medians with the lowest and
+  highest 1% set aside, widened by `margin` = the largest of 0.1 x (high - low), 4 x the
+  noise of a window median (measured inside the baseline windows, so a slope or a daily
+  cycle does not widen it) and one step of the stored resolution for int32 baselines.
+  `intervals` (largest 12 by `beyond_range`, in index order): runs of adjacent windows
+  past `high + margin` (`side: above`) or below `low - margin` (`below`), with `start`,
+  `end`, `length`, times, `peak_median` and `beyond_range` (distance of the peak from the
+  range). Also `windows_compared`, `windows_outside`, `intervals_total`. `state` is `ok`,
+  `cannot_open`, `unreadable`, `baseline_too_short` (fewer than 8 windows) or
+  `target_too_short`. Values are compared in real units, so the two files may differ in
+  type or scale. It tells that the level left the normal range, not why; a change that
+  stays inside the range (for example a shift during the low part of a daily cycle) is not
+  reported. Costs one sequential read of the baseline (about 0.2 s for 10M points).
+  `plateaus` (only with `--plateaus`; the rest of the output does not change): short level
+  shifts that return, about 4 to 40 points, which the spike detector (at most 3 points) and
+  the step detector miss. Mainline values only. For windows of w = 4, 8, 16, 32 points
+  (every max(1, w/4) points) the window is compared with the medians of the K points before
+  and after it (K = max(16, 2w)); both sides must agree, so a step is not a plateau, and at
+  least 4 points and a majority of the window must have moved. `score` = the smaller of the
+  two shifts / the noise of window medians at that scale (`scales[].noise`); windows above
+  `threshold` (5) merge into `intervals` (largest 12 by score, in index order) with
+  `direction`, `start`, `end`, `length`, times, `level` (window median) and `level_around`.
+  `intervals_total` counts all. On server-type metrics it can report dozens of intervals per
+  file; the shown 12 are the strongest. Costs about 5 s for 10M points (4 threads) and 8 bytes
+  of memory per point.
+  `drift` (only with `--drift`; the rest of the output does not change): slow drifts (a
+  leak, wear) out of the normal range, flagged near where they start. Windows of
+  Wd = max(16, W / 4) points; the first 20% of the windows (at least 16) are the reference:
+  range `[low, high]` = their medians with the lowest and highest 1% set aside, `margin` =
+  0.1 x (high - low). Two CUSUMs add up how far window medians go past `high + margin` or
+  below `low - margin`, in units of `noise` (the noise of a window median, at least one int32
+  step and the smallest gap between distinct reference medians). `intervals` (largest 12 by
+  `peak`, in index order): `{direction, start, alarm, end, length, times, level_change,
+  peak}`; `start` = where the sum left 0, `alarm` = where it passed `threshold` (5), `end` =
+  where it came back to 0 (or the end of the file), `level_change` = median of the window
+  medians in the second half of the interval - `reference_level`. `state` is `ok` or
+  `too_short`. The reference must cover the normal variation: on a daily cycle a drift
+  leaves the range near each peak, so it shows as one interval per day, and a file that
+  starts at night flags the first afternoon. A drift that stays inside the range is not
+  reported. Costs one more sequential read (about 0.2 s for 10M points).
 - `missing`: missing values (NaN). `count`, `runs`, and `missing_runs` (longest 20,
   in index order): `{start, end, length, start_time, duration_s, before, after,
   change}`. `before` / `after` are the mainline medians of up to 64 points just
