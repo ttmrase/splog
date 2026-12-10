@@ -287,6 +287,7 @@ struct Opt {
   uint32_t merge_gap = 0;
   size_t top_events = 20, top_blocks = 10, outliers = 3, max_steps = 50, max_notable = 40;
   bool all_blocks = false, all_events = false, verify_a = true, strict = false, timing = false;
+  std::string baseline;   // summary --baseline: a normal-operation splog file whose range of window medians is compared
 };
 
 struct CorruptRec { uint64_t block, start; int64_t end; Fail reason; };
@@ -348,6 +349,18 @@ struct Analysis {
   struct LevelExt { bool ok = false; uint64_t s = 0, e = 0, xs = 0, xe = 0; double med = NAN; };
   LevelExt lvl_lo, lvl_hi;
   uint64_t lvl_win = 0; double lvl_typ = NAN;
+  // window medians over all finite values (W = lvl_W), kept for the --baseline comparison
+  struct LvlWin { uint64_t s, e; double med; };
+  std::vector<LvlWin> lvl_wins; uint64_t lvl_W = 0;
+  // summary --baseline: windows whose median is outside the range of the baseline's window medians (see baseline_compare)
+  struct BaseCmp {
+    bool asked = false;
+    const char* state = "ok";   // ok, cannot_open, unreadable, baseline_too_short, target_too_short
+    uint64_t points = 0, windows = 0, win_out = 0, win_cmp = 0;
+    double lo = NAN, hi = NAN, margin = NAN;   // in the target's value units (before the int32 scale)
+    struct Iv { uint64_t s, e; bool above; double peak; };
+    std::vector<Iv> iv; size_t total = 0;
+  } bl;
   // trend segments (splog_trend.hpp) and, per segment, the levels just outside it, anomaly clusters and missing points inside
   splog_trend::Result trend;
   struct TrendInfo { double before = NAN, after = NAN; uint64_t spikes = 0, missing = 0; };
@@ -723,6 +736,7 @@ static void trend_segments(Analysis& a, StreamDecoder& sd, const BlockIndex& idx
 static void sustained_levels(Analysis& a, StreamDecoder& sd, const BlockIndex& idx) {
   const uint64_t W = std::min<uint64_t>(4096, std::max<uint64_t>(16, a.seen / 256));
   if (a.seen < 8 * W) return;
+  a.lvl_W = W;
   struct Win { uint64_t s, e; double med; };
   std::vector<Win> wins;
   std::vector<double> v; v.reserve(W);
@@ -740,6 +754,7 @@ static void sustained_levels(Analysis& a, StreamDecoder& sd, const BlockIndex& i
     if (cur != UINT64_MAX && v.size() * 2 >= W && (cur + 1) * W <= a.seen) {
       std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
       wins.push_back({cur * W, (cur + 1) * W, v[v.size() / 2]});
+      a.lvl_wins.push_back({cur * W, (cur + 1) * W, v[v.size() / 2]});
     }
     if (cur != UINT64_MAX) {
       if (tv.size() >= 8) wsig.push_back(splog_trend::robust_sigma_d2(tv));   // before the median below reorders tv
@@ -834,6 +849,96 @@ static void trend_segments(Analysis& a, StreamDecoder& sd, const BlockIndex& idx
     a.trend_info.push_back(ti);
   }
   a.trend.segs.swap(kept);
+}
+
+// summary --baseline: compare the target's window medians with the range of a baseline file's window medians.
+// The baseline (a log of normal operation) is cut into windows of the same W as the target's sustained_level; a window
+// counts if it has at least W/2 finite values. Range [lo, hi] = the medians after setting aside the floor(kBlTrim x count)
+// lowest and highest (a short event in the baseline must not widen the range), widened by the margin
+// M = max(kBlRangeFrac x (hi - lo), kBlDiffMult x s_d, one step of the stored resolution for int32 baselines),
+// s_d = noise of a window median measured inside the baseline windows: (median of quarters 1 and 4 - median of quarters
+// 2 and 3) / 2, robust spread over the windows (MAD x 1.4826). A straight slope inside a window cancels, so a daily cycle
+// does not widen the margin. The constants
+// were chosen on synthetic development data only (compress_log/baseline in the project notes). An outside interval is a run of adjacent target windows past hi + M (above) or
+// below lo - M (below). Values are compared in real units (int32 scale applied), so the two files may differ in type
+// or scale. Reads the baseline once, sequentially. Does nothing to the rest of the summary.
+static constexpr double kBlRangeFrac = 0.1, kBlDiffMult = 4.0, kBlTrim = 0.01;
+static constexpr size_t kBlShow = 12;
+static void baseline_compare(Analysis& a, const std::string& path, StreamDecoder& sd) {
+  auto& B = a.bl;
+  B.asked = true;
+  FileSrc src; src.f = splog_platform::u8fopen(path, "rb");
+  if (!src.f) { B.state = "cannot_open"; return; }
+  std::setvbuf(src.f, g_vbuf[1], _IOFBF, sizeof g_vbuf[1]);
+  if (!sd.open(src.reader())) { B.state = "unreadable"; std::fclose(src.f); return; }
+  const FileInfo bfi = sd.info();
+  const VT bvt = vt_of(bfi);
+  const uint64_t W = a.lvl_W;
+  std::vector<double> meds, v, qa, qb, d;
+  uint64_t cur = UINT64_MAX, seen = 0;
+  const uint64_t q = W / 4;
+  const double conv = bvt.mul / a.vt.mul;   // baseline value -> target value units
+  auto umed = [](std::vector<double>& x) { std::nth_element(x.begin(), x.begin() + x.size() / 2, x.end()); return x[x.size() / 2]; };
+  auto flush = [&]() {
+    if (W && cur != UINT64_MAX && v.size() * 2 >= W) {
+      meds.push_back(umed(v) * conv);
+      if (!qa.empty() && !qb.empty()) d.push_back((umed(qa) - umed(qb)) * conv);
+    }
+    v.clear(); qa.clear(); qb.clear();
+  };
+  sd.set_corrupt_handler(on_corrupt_noop, nullptr);
+  sd.decode_blocks([&](uint64_t base, const uint32_t* vals, uint32_t n) {
+    seen = base + n;
+    if (!W) return;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t w = (base + i) / W;
+      if (w != cur) { flush(); cur = w; }
+      const double x = raw_value(vals[i], bfi.dtype);
+      if (!std::isfinite(x)) continue;
+      v.push_back(x);
+      const uint64_t j = (base + i) % W;
+      (j < q || j >= W - q ? qa : qb).push_back(x);
+    }
+  });
+  // the last window counts only if complete (as in the target)
+  if (W && cur != UINT64_MAX && (cur + 1) * W <= seen) flush();
+  std::fclose(src.f);
+  B.points = seen; B.windows = meds.size();
+  if (!W || a.lvl_wins.empty()) { B.state = "target_too_short"; return; }
+  if (meds.size() < 8) { B.state = "baseline_too_short"; return; }
+  double sdv = 0;
+  if (!d.empty()) {
+    const double md = umed(d);
+    for (auto& x : d) x = std::fabs(x - md);
+    sdv = umed(d) * 1.4826 / 2;
+  }
+  {
+    std::vector<double> srt(meds);
+    std::sort(srt.begin(), srt.end());
+    const size_t k = static_cast<size_t>(kBlTrim * static_cast<double>(srt.size()));
+    B.lo = srt[k]; B.hi = srt[srt.size() - 1 - k];
+  }
+  const double quantum = bfi.dtype == DType::I32 ? conv : 0.0;   // window medians of int32 values move in whole steps
+  B.margin = std::max({kBlRangeFrac * (B.hi - B.lo), kBlDiffMult * sdv, quantum});
+  const double up = B.hi + B.margin, dn = B.lo - B.margin;
+  std::vector<Analysis::BaseCmp::Iv> all;
+  for (size_t i = 0; i < a.lvl_wins.size(); ++i) {
+    const auto& w = a.lvl_wins[i];
+    ++B.win_cmp;
+    const int side = w.med > up ? 1 : w.med < dn ? -1 : 0;
+    if (!side) continue;
+    ++B.win_out;
+    if (!all.empty() && all.back().e == w.s && all.back().above == (side > 0)) {
+      auto& c = all.back(); c.e = w.e;
+      if (side > 0 ? w.med > c.peak : w.med < c.peak) c.peak = w.med;
+    } else all.push_back({w.s, w.e, side > 0, w.med});
+  }
+  B.total = all.size();
+  auto beyond = [&](const Analysis::BaseCmp::Iv& x) { return x.above ? x.peak - B.hi : B.lo - x.peak; };
+  std::stable_sort(all.begin(), all.end(), [&](const auto& x, const auto& y) { return beyond(x) > beyond(y); });
+  if (all.size() > kBlShow) all.resize(kBlShow);
+  std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) { return x.s < y.s; });
+  B.iv = std::move(all);
 }
 
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
@@ -1021,6 +1126,29 @@ static void put_missing(Out& o, const Analysis& a) {
 }
 
 // ------------------------------------------------------------------ summary
+// summary --baseline (see baseline_compare). Only written when --baseline is given
+static void put_baseline(Out& o, const Analysis& a) {
+  const auto& B = a.bl;
+  o.f(",\"baseline\":{\"note\":\"medians of %" PRIu64 "-point windows compared with the range of the baseline file's window medians (same window), widened by margin; outside = adjacent windows past high + margin or below low - margin. Says the level left the normal range, not why. Check with zoom\",\"state\":\"%s\",\"window\":%" PRIu64
+      ",\"baseline_samples\":%" PRIu64 ",\"baseline_windows\":%" PRIu64, a.lvl_W, B.state, a.lvl_W, B.points, B.windows);
+  if (std::strcmp(B.state, "ok") != 0) { o.raw("}"); return; }
+  o.raw(",\"low\":"); put_level(o, a, B.lo);
+  o.raw(",\"high\":"); put_level(o, a, B.hi);
+  o.raw(",\"margin\":"); put_level(o, a, B.margin);
+  o.f(",\"windows_compared\":%" PRIu64 ",\"windows_outside\":%" PRIu64 ",\"intervals_total\":%zu,\"intervals_shown\":%zu,\"intervals\":[",
+      B.win_cmp, B.win_out, B.total, B.iv.size());
+  for (size_t i = 0; i < B.iv.size(); ++i) {
+    const auto& x = B.iv[i];
+    if (i) o.raw(",");
+    o.f("{\"side\":\"%s\",\"start\":%" PRIu64 ",\"end\":%" PRIu64 ",\"length\":%" PRIu64, x.above ? "above" : "below", x.s, x.e, x.e - x.s);
+    a.ta.put(o, "start_time", x.s); a.ta.put(o, "end_time", x.e - 1); a.ta.put_dur(o, "duration_s", x.e - x.s);
+    o.raw(",\"peak_median\":"); put_level(o, a, x.peak);
+    o.raw(",\"beyond_range\":"); put_level(o, a, x.above ? x.peak - B.hi : B.lo - x.peak);
+    o.raw("}");
+  }
+  o.raw("]}");
+}
+
 static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   const DType dt = a.fi.dtype;
   o.raw("{\"schema_version\":1,\"command\":\"summary\",\"file\":"); o.str(a.path);
@@ -1118,6 +1246,7 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
       o.raw("]}");
     }
   }
+  if (a.bl.asked) put_baseline(o, a);
   o.raw("}");
   put_missing(o, a);
   // detected_anomalies
@@ -2122,7 +2251,7 @@ static int anchor_cmd(const std::string& path, const VerifyOpt& opt, StreamDecod
 static void usage() {
   std::fprintf(stderr,
                "usage:\n"
-               "  splog-cli summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N] [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a] [--timing]\n"
+               "  splog-cli summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N] [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a] [--timing] [--baseline normal.splog]\n"
                "  splog-cli compare <a> <b> [--strict] [--merge-gap n] [--no-verify-a] [--timing]\n"
                "  splog-cli zoom <file> (--start i --count n | --center i --window w) [--json|--csv] [--timing]\n"
                "  splog-cli decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
@@ -2172,6 +2301,7 @@ int main(int argc0, char** argv0) {
     else if (a == "--all-events") opt.all_events = true;
     else if (a == "--no-verify-a") opt.verify_a = false;
     else if (a == "--strict") opt.strict = true;
+    else if (a == "--baseline") { if (i + 1 >= argc) { usage(); return 2; } opt.baseline = argv[++i]; }
     else if (a == "--timing") opt.timing = true;
     else if (a == "--start") { start = next(); has_start = true; }
     else if (a == "--count") count = next();
@@ -2205,6 +2335,7 @@ int main(int argc0, char** argv0) {
   if (cmd == "summary" && pos.size() == 1) {
     Analysis a;
     if (!analyze(pos[0], opt, a, sd, 0)) { std::fprintf(stderr, TR("cannot open %s\n", "開けません: %s\n"), pos[0].c_str()); return 2; }
+    if (!opt.baseline.empty() && a.opened) baseline_compare(a, opt.baseline, sd);
     summary_json(o, a, opt);
     rc = a.opened && a.st == Status::Ok ? 0 : 1;
   } else if (cmd == "compare" && pos.size() == 2) {

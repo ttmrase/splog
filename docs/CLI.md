@@ -66,6 +66,7 @@ further down to find the value column.
 ```
 splog summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N]
                      [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a]
+                     [--baseline normal.splog]
 ```
 
 Main fields:
@@ -103,6 +104,21 @@ Main fields:
   up-and-down (for example a daily cycle) is reported once as `oscillation`
   `{start, end, period_points, period_s, cycles, amplitude}` and removed before the
   segments are searched. `no_trend: true` when the medians vary less than 10x their noise.
+  `baseline` (only with `--baseline`; the rest of the output does not change): compares
+  the same window medians with a log of normal operation. The baseline file is cut into
+  windows of the same W; its range `[low, high]` is the window medians with the lowest and
+  highest 1% set aside, widened by `margin` = the largest of 0.1 x (high - low), 4 x the
+  noise of a window median (measured inside the baseline windows, so a slope or a daily
+  cycle does not widen it) and one step of the stored resolution for int32 baselines.
+  `intervals` (largest 12 by `beyond_range`, in index order): runs of adjacent windows
+  past `high + margin` (`side: above`) or below `low - margin` (`below`), with `start`,
+  `end`, `length`, times, `peak_median` and `beyond_range` (distance of the peak from the
+  range). Also `windows_compared`, `windows_outside`, `intervals_total`. `state` is `ok`,
+  `cannot_open`, `unreadable`, `baseline_too_short` (fewer than 8 windows) or
+  `target_too_short`. Values are compared in real units, so the two files may differ in
+  type or scale. It tells that the level left the normal range, not why; a change that
+  stays inside the range (for example a shift during the low part of a daily cycle) is not
+  reported. Costs one sequential read of the baseline (about 0.2 s for 10M points).
 - `missing`: missing values (NaN). `count`, `runs`, and `missing_runs` (longest 20,
   in index order): `{start, end, length, start_time, duration_s, before, after,
   change}`. `before` / `after` are the mainline medians of up to 64 points just
