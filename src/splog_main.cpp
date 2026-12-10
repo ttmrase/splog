@@ -29,7 +29,7 @@
 #include <string>
 
 #ifndef SPLOG_VERSION
-#define SPLOG_VERSION "0.6.0"
+#define SPLOG_VERSION "0.6.1"
 #endif
 
 int splog_enc_main(int argc, char** argv);

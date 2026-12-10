@@ -29,7 +29,7 @@ Python の標準ライブラリだけを使う。ツールが扱うファイル�
 """
 import argparse, fnmatch, json, locale, os, re, shutil, subprocess, sys, time
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # newest first
 MAX_ZOOM = 2000
 MAX_CHECK = 100
