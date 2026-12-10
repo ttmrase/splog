@@ -40,6 +40,7 @@
 #include "splog_trend.hpp"
 
 #include <algorithm>
+#include <thread>
 #include <cctype>
 #include <chrono>
 #include <cinttypes>
@@ -288,6 +289,7 @@ struct Opt {
   size_t top_events = 20, top_blocks = 10, outliers = 3, max_steps = 50, max_notable = 40;
   bool all_blocks = false, all_events = false, verify_a = true, strict = false, timing = false;
   std::string baseline;   // summary --baseline: a normal-operation splog file whose range of window medians is compared
+  bool plateaus = false;  // summary --plateaus: short level shifts that return (see plateau_scan)
 };
 
 struct CorruptRec { uint64_t block, start; int64_t end; Fail reason; };
@@ -361,6 +363,14 @@ struct Analysis {
     struct Iv { uint64_t s, e; bool above; double peak; };
     std::vector<Iv> iv; size_t total = 0;
   } bl;
+  // summary --plateaus (see plateau_scan)
+  struct Plateaus {
+    bool asked = false, ok = false;
+    struct Scale { uint32_t w; double noise; bool used; };
+    std::vector<Scale> scales;
+    struct Iv { uint64_t s, e; double score, level, around; bool up; };
+    std::vector<Iv> iv; size_t total = 0;
+  } pl;
   // trend segments (splog_trend.hpp) and, per segment, the levels just outside it, anomaly clusters and missing points inside
   splog_trend::Result trend;
   struct TrendInfo { double before = NAN, after = NAN; uint64_t spikes = 0, missing = 0; };
@@ -941,6 +951,122 @@ static void baseline_compare(Analysis& a, const std::string& path, StreamDecoder
   B.iv = std::move(all);
 }
 
+// summary --plateaus: short level shifts that return (4 to about 40 points), which the spike detector (at most 3 points)
+// and the step detector (one-sided) do not flag. Mainline values only (B points and missing values left out).
+// For scales w = 4, 8, 16, 32 at positions every max(1, w/4) points: the window [i, i+w), the K points before and the
+// K points after (K = max(16, 2w)). up = min(v_up - b, v_up - a), where b, a are the medians before / after and v_up is
+// the lower median or the 4th largest value of the window, whichever is lower (so at least 4 points and a majority moved);
+// down is the mirror. noise s_w = 1.4826 x MAD over the positions of (window median - median of before and after).
+// A window counts when up or down > kPlC x s_w; overlapping and touching windows of any scale merge into one interval.
+// Both sides must agree, so a step (one side only) is not reported. kPlC was chosen on synthetic development data only.
+static constexpr double kPlC = 5.0;
+static constexpr size_t kPlShow = 12;
+static void plateau_scan(Analysis& a, StreamDecoder& sd) {
+  auto& P = a.pl;
+  P.asked = true;
+  const uint64_t n = a.seen;
+  std::vector<double> x(n, NAN);
+  size_t bp = 0;
+  sd.set_corrupt_handler(on_corrupt_noop, nullptr);
+  sd.decode_blocks([&](uint64_t base, const uint32_t* vals, uint32_t m) {
+    for (uint32_t i = 0; i < m && base + i < n; ++i) {
+      const uint64_t at = base + i;
+      while (bp < a.bpos.size() && a.bpos[bp] < at) ++bp;
+      if (bp < a.bpos.size() && a.bpos[bp] == at) continue;
+      const double v = raw_value(vals[i], a.fi.dtype);
+      if (std::isfinite(v)) x[at] = v;
+    }
+  });
+  struct Hit { uint64_t s, e; double score, level, around; bool up; };
+  std::vector<Hit> hits;
+  // sorted finite values of a sliding range (at most 64 values, so insert / erase by memmove is cheap)
+  struct Sorted {
+    std::vector<double> v;
+    void add(double t) { if (!std::isnan(t)) v.insert(std::upper_bound(v.begin(), v.end(), t), t); }
+    void del(double t) { if (!std::isnan(t)) v.erase(std::lower_bound(v.begin(), v.end(), t)); }
+  };
+  // k-th smallest (from 0) of the union of two sorted ranges
+  auto kth2 = [](const std::vector<double>& p, const std::vector<double>& q, size_t k) {
+    size_t lo = k > q.size() ? k - q.size() : 0, hi = std::min(k, p.size());
+    while (lo < hi) {   // number i of elements taken from p
+      const size_t i = (lo + hi) / 2, j = k - i;
+      if (j > 0 && i < p.size() && q[j - 1] > p[i]) lo = i + 1; else hi = i;
+    }
+    const size_t i = lo, j = k - i;
+    if (i >= p.size()) return q[j];
+    if (j >= q.size()) return p[i];
+    return std::min(p[i], q[j]);
+  };
+  // the four scales are independent: one thread each (results merged and sorted below, so the output does not depend on timing)
+  const uint32_t scales[4] = {4, 8, 16, 32};
+  Analysis::Plateaus::Scale scs[4];
+  std::vector<Hit> shits[4];
+  auto run_scale = [&](int si) {
+    const uint32_t w = scales[si];
+    std::vector<double> dv;
+    std::vector<Hit>& hits = shits[si];
+    const uint64_t K = std::max<uint64_t>(16, 2 * w), st = std::max<uint32_t>(1, w / 4);
+    Analysis::Plateaus::Scale sc{w, 0.0, false};
+    if (n < w + 2 * K + 1) { scs[si] = sc; return; }
+    double s = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      Sorted B, W, A;
+      for (uint64_t j = 0; j < K; ++j) B.add(x[j]);
+      for (uint64_t j = K; j < K + w; ++j) W.add(x[j]);
+      for (uint64_t j = K + w; j < K + w + K; ++j) A.add(x[j]);
+      if (pass == 0) dv.clear();
+      for (uint64_t i = K; i + w + K <= n; i += st) {
+        if (i > K) {   // slide all three ranges by st (i - st -> i)
+          for (uint64_t j = i - st; j < i; ++j) { B.del(x[j - K]); B.add(x[j]); W.del(x[j]); A.del(x[j + w]); }
+          for (uint64_t j = i - st; j < i; ++j) { W.add(x[j + w]); A.add(x[j + w + K]); }
+        }
+        const size_t nb = B.v.size(), na = A.v.size(), c = W.v.size();
+        if (c * 2 < w || nb * 2 < K || na * 2 < K) continue;
+        const double mid = W.v[c / 2], around = kth2(B.v, A.v, (nb + na) / 2);
+        if (pass == 0) { dv.push_back(mid - around); continue; }
+        if (c < 4) continue;
+        const double b = B.v[nb / 2], af = A.v[na / 2];
+        const double vu = W.v[std::min((c - 1) / 2, c - 4)], vd = W.v[std::max<size_t>(c / 2, 3)];
+        const double up = std::max(0.0, std::min(vu - b, vu - af)), dn = std::max(0.0, std::min(b - vd, af - vd));
+        const double score = std::max(up, dn) / s;
+        if (score > kPlC) hits.push_back({i, i + w, score, mid, around, up >= dn});
+      }
+      if (pass == 0) {
+        if (dv.size() < 8) break;
+        auto umed = [](std::vector<double>& v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+        const double md = umed(dv);
+        for (auto& d : dv) d = std::fabs(d - md);
+        s = umed(dv) * 1.4826;
+        sc.noise = s; sc.used = s > 0;
+        if (!(s > 0)) break;
+      }
+    }
+    scs[si] = sc;
+  };
+  {
+    std::vector<std::thread> th;
+    for (int si = 1; si < 4; ++si) th.emplace_back(run_scale, si);
+    run_scale(0);
+    for (auto& t : th) t.join();
+  }
+  for (int si = 0; si < 4; ++si) { P.scales.push_back(scs[si]); hits.insert(hits.end(), shits[si].begin(), shits[si].end()); }
+  P.ok = true;
+  std::sort(hits.begin(), hits.end(), [](const Hit& p, const Hit& q) { return p.s != q.s ? p.s < q.s : p.e < q.e; });
+  std::vector<Analysis::Plateaus::Iv> all;
+  for (const auto& h : hits) {
+    if (!all.empty() && h.s <= all.back().e) {
+      auto& c = all.back();
+      c.e = std::max(c.e, h.e);
+      if (h.score > c.score) { c.score = h.score; c.level = h.level; c.around = h.around; c.up = h.up; }
+    } else all.push_back({h.s, h.e, h.score, h.level, h.around, h.up});
+  }
+  P.total = all.size();
+  std::stable_sort(all.begin(), all.end(), [](const auto& p, const auto& q) { return p.score > q.score; });
+  if (all.size() > kPlShow) all.resize(kPlShow);
+  std::sort(all.begin(), all.end(), [](const auto& p, const auto& q) { return p.s < q.s; });
+  P.iv = std::move(all);
+}
+
 static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const BlockIndex& idx) {
   const DType dt = a.fi.dtype;
   // 0. local levels around step candidates and missing runs (decompresses at most 2 x 64 points each)
@@ -957,6 +1083,7 @@ static void post_analyze(Analysis& a, const Opt& opt, StreamDecoder& sd, const B
   }
   // 0b. lowest / highest sustained level (window medians of the mainline; decompresses the readable data once)
   sustained_levels(a, sd, idx);
+  if (opt.plateaus) plateau_scan(a, sd);   // only with --plateaus
   // 1. stuck-value candidates and their positions (scan B once more; a few ms for 10M points)
   auto sv = stuck_values(a, 5);
   for (auto& x : sv) { StuckInfo si{}; si.raw = x.raw; si.count = x.count; si.first = UINT64_MAX; a.stuck.push_back(si); }
@@ -1149,6 +1276,31 @@ static void put_baseline(Out& o, const Analysis& a) {
   o.raw("]}");
 }
 
+// summary --plateaus (see plateau_scan). Only written when --plateaus is given
+static void put_plateaus(Out& o, const Analysis& a) {
+  const auto& P = a.pl;
+  o.f(",\"plateaus\":{\"note\":\"short level shifts that return (about 4 to 40 points; spikes of at most 3 points are the detector's), both sides agreeing, so a step is not one. score = shift / noise of window medians at that scale, reported above %g. Check with zoom\",\"threshold\":%g,\"scales\":[", kPlC, kPlC);
+  for (size_t i = 0; i < P.scales.size(); ++i) {
+    const auto& sc = P.scales[i];
+    if (i) o.raw(",");
+    o.f("{\"window\":%u,\"noise\":", sc.w);
+    if (sc.used) put_level(o, a, sc.noise); else o.raw("null");
+    o.raw("}");
+  }
+  o.f("],\"intervals_total\":%zu,\"intervals_shown\":%zu,\"intervals\":[", P.total, P.iv.size());
+  for (size_t i = 0; i < P.iv.size(); ++i) {
+    const auto& x = P.iv[i];
+    if (i) o.raw(",");
+    o.f("{\"direction\":\"%s\",\"start\":%" PRIu64 ",\"end\":%" PRIu64 ",\"length\":%" PRIu64, x.up ? "up" : "down", x.s, x.e, x.e - x.s);
+    a.ta.put(o, "start_time", x.s); a.ta.put(o, "end_time", x.e - 1); a.ta.put_dur(o, "duration_s", x.e - x.s);
+    o.raw(",\"level\":"); put_level(o, a, x.level);
+    o.raw(",\"level_around\":"); put_level(o, a, x.around);
+    o.raw(",\"score\":"); o.num(std::round(x.score * 10) / 10);
+    o.raw("}");
+  }
+  o.raw("]}");
+}
+
 static void summary_json(Out& o, Analysis& a, const Opt& opt) {
   const DType dt = a.fi.dtype;
   o.raw("{\"schema_version\":1,\"command\":\"summary\",\"file\":"); o.str(a.path);
@@ -1247,6 +1399,7 @@ static void summary_json(Out& o, Analysis& a, const Opt& opt) {
     }
   }
   if (a.bl.asked) put_baseline(o, a);
+  if (a.pl.asked) put_plateaus(o, a);
   o.raw("}");
   put_missing(o, a);
   // detected_anomalies
@@ -2251,7 +2404,7 @@ static int anchor_cmd(const std::string& path, const VerifyOpt& opt, StreamDecod
 static void usage() {
   std::fprintf(stderr,
                "usage:\n"
-               "  splog-cli summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N] [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a] [--timing] [--baseline normal.splog]\n"
+               "  splog-cli summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N] [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a] [--timing] [--baseline normal.splog] [--plateaus]\n"
                "  splog-cli compare <a> <b> [--strict] [--merge-gap n] [--no-verify-a] [--timing]\n"
                "  splog-cli zoom <file> (--start i --count n | --center i --window w) [--json|--csv] [--timing]\n"
                "  splog-cli decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
@@ -2301,6 +2454,7 @@ int main(int argc0, char** argv0) {
     else if (a == "--all-events") opt.all_events = true;
     else if (a == "--no-verify-a") opt.verify_a = false;
     else if (a == "--strict") opt.strict = true;
+    else if (a == "--plateaus") opt.plateaus = true;
     else if (a == "--baseline") { if (i + 1 >= argc) { usage(); return 2; } opt.baseline = argv[++i]; }
     else if (a == "--timing") opt.timing = true;
     else if (a == "--start") { start = next(); has_start = true; }

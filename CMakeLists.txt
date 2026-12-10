@@ -122,6 +122,10 @@ if(SPLOG_TESTS)
     add_test(NAME baseline COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_baseline.py"
              $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/baselinetest")
     set_tests_properties(baseline PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
+    # summary --plateaus (standard library only)
+    add_test(NAME plateaus COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_plateaus.py"
+             $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/plateaustest")
+    set_tests_properties(plateaus PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL " ENVIRONMENT "${SPLOG_PYENV}")
     # format v5: time stream, order witness, seal, splog verify (standard library only)
     add_test(NAME seal COMMAND ${Python3_EXECUTABLE} "${SPLOG_TESTDIR}/test_seal.py"
              $<TARGET_FILE:splog> "${CMAKE_CURRENT_BINARY_DIR}/sealtest")

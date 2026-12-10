@@ -66,7 +66,7 @@ further down to find the value column.
 ```
 splog summary <file> [--top-events N] [--top-blocks N] [--max-steps N] [--max-notable N]
                      [--all-blocks] [--all-events] [--merge-gap n] [--no-verify-a]
-                     [--baseline normal.splog]
+                     [--baseline normal.splog] [--plateaus]
 ```
 
 Main fields:
@@ -119,6 +119,18 @@ Main fields:
   type or scale. It tells that the level left the normal range, not why; a change that
   stays inside the range (for example a shift during the low part of a daily cycle) is not
   reported. Costs one sequential read of the baseline (about 0.2 s for 10M points).
+  `plateaus` (only with `--plateaus`; the rest of the output does not change): short level
+  shifts that return, about 4 to 40 points, which the spike detector (at most 3 points) and
+  the step detector miss. Mainline values only. For windows of w = 4, 8, 16, 32 points
+  (every max(1, w/4) points) the window is compared with the medians of the K points before
+  and after it (K = max(16, 2w)); both sides must agree, so a step is not a plateau, and at
+  least 4 points and a majority of the window must have moved. `score` = the smaller of the
+  two shifts / the noise of window medians at that scale (`scales[].noise`); windows above
+  `threshold` (5) merge into `intervals` (largest 12 by score, in index order) with
+  `direction`, `start`, `end`, `length`, times, `level` (window median) and `level_around`.
+  `intervals_total` counts all. On server-type metrics it can report dozens of intervals per
+  file; the shown 12 are the strongest. Costs about 5 s for 10M points (4 threads) and 8 bytes
+  of memory per point.
 - `missing`: missing values (NaN). `count`, `runs`, and `missing_runs` (longest 20,
   in index order): `{start, end, length, start_time, duration_s, before, after,
   change}`. `before` / `after` are the mainline medians of up to 64 points just

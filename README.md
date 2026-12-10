@@ -87,6 +87,7 @@ splog decode temperature.splg --out restored.csv
 | `splog encode <in> <out>` | splog file and a short report |
 | `splog summary <file>` | JSON: health (CRC, corrupt blocks), detector settings, series metadata, anomaly statistics, top events, stuck values, steps, notable blocks |
 | `splog summary <file> --baseline <normal>` | Same JSON plus `global.baseline`: where the level left the range of a log of normal operation |
+| `splog summary <file> --plateaus` | Same JSON plus `global.plateaus`: short level shifts (about 4 to 40 points) that return |
 | `splog compare <a> <b>` | JSON: differences in anomaly counts, where they changed, and whether the detector settings match |
 | `splog zoom <file>` | JSON or CSV rows `[index, value, is_anomaly]` for a range |
 | `splog decode <file>` | CSV (`index,time,value`) or raw values (`--format raw\|raw-src`) |
