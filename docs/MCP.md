@@ -15,7 +15,7 @@ calls the `splog` executable for every request and never loads a whole log into 
 |---|---|
 | `splog_list_files` | Lists the `.splg` files in the data folder (and CSV/TSV inputs with `include_inputs`). |
 | `splog_info` | Reads only the file header: type, unit, name, time axis, detector settings. |
-| `splog_summary` | Overview of one log: health, detector, series, anomaly statistics, stuck values, steps, notable blocks; at the end `sealer` (identity, fingerprint, signature state), without any check or verdict. |
+| `splog_summary` | Overview of one log: health, detector, series, anomaly statistics, stuck values, steps, notable blocks; at the end `sealer` (identity, fingerprint, signature state), without any check or verdict. Optional detection channels, the same as the CLI's `--baseline` / `--plateaus` / `--drift`: `baseline` (a normal-operation log inside the data folder), `plateaus`, `drift`. Their output (`global.baseline`, `global.plateaus`, `global.drift`) is the CLI's JSON as is; without them the summary is unchanged. |
 | `splog_compare` | Differences between two logs, with the main cause and the ranges that changed. |
 | `splog_zoom` | Exact values of up to 2,000 points, with the anomaly flag of each point. |
 | `splog_check` | Exact values of up to 100 listed indexes (any spread). The agent re-reads every value it cites right before answering. |
@@ -24,6 +24,17 @@ calls the `splog` executable for every request and never loads a whole log into 
 
 All tools except `splog_encode` are read-only. The server also sends instructions
 (how to investigate without making up values) and a prompt, `splog_investigate`.
+
+Every tool description ends with an example call. When a call has a wrong argument
+(a missing `count`, `indices` instead of `indexes`, a file that does not exist, ...), the
+error reply says what was wrong, lists unknown argument names and shows a correct call
+with the visible file names. The server keeps no state; retrying is up to the assistant.
+
+The instructions tell the assistant to call `splog_verify` only when the user brings up
+tampering, origin, integrity or trust, or when the summary shows corrupt blocks. In
+ordinary reading it does not call it and does not bring up sealing in its answer. When
+it does call it, it reports the verdict and its grounds (broken blocks, sealer, order
+witness) only from the tool's output.
 
 ## Safety
 
@@ -81,6 +92,9 @@ On macOS / Linux use `python3` and forward slashes.
   anomalies or signs of failure, and what is happening? Show the raw data."
 - "Compare line_a_monday.splg and line_a_tuesday.splg. Why are there more anomalies?"
 - "Is ecg_0412.splg intact? Up to where can it be read?"
+- "normal_week.splg is a week of normal operation. Where does line_a.splg leave its normal range?"
+  (the assistant passes `baseline`)
+- "Has pump_7.splg been slowly losing pressure, and since when?" (the assistant passes `drift`)
 
 The assistant's answers cite indexes and times that you can check yourself with
 `splog zoom`.
