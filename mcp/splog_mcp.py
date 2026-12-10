@@ -305,7 +305,8 @@ def tool_defs(lang, files_enum=None, allow_write=False):
             "name": "splog_verify",
             "title": T(lang, "Integrity, sealer and time order (format v5/v6)", "完全性・封印者・時刻の順序（形式 v5/v6）"),
             "description": T(lang,
-                "Checks a file's integrity, who sealed it and the order of its stored times. Reads every block and CRC. Format v6: follows "
+                "Checks a file's integrity, who sealed it and the order of its stored times. Call it when the user asks about tampering, origin, "
+                "integrity or trust, and once when splog_summary reports corrupt blocks; not in ordinary reading otherwise. Reads every block and CRC. Format v6: follows "
                 "the SHA-256 block chain (chain.status ok / broken with first_bad_block / incomplete), checks seal version 2 (seal_sha256_ok, "
                 "chain_head_ok, file_length_ok, block_count_ok, stats_match) and reports the sealer: sealer.identity (present / absent), "
                 "sealer.public_key_fingerprint, signature.status (unsigned / ok / mismatch / not_checked; ok only with verify_key, a public key "
@@ -317,7 +318,7 @@ def tool_defs(lang, files_enum=None, allow_write=False):
                 "the data are right. Pass expect (a SHA-256 the user kept elsewhere) to detect a replaced file; without it a seal only shows "
                 "the file is self-consistent, so never call a file untampered unless expect matched. tolerance (e.g. 500ms) also counts the "
                 "outliers late by more than that.",
-                "ファイルの完全性、封印者、保存された時刻の順序を確かめる。全ブロックと CRC を読む。形式 v6 では SHA-256 のブロック連鎖をたどり（chain.status が ok / "
+                "ファイルの完全性、封印者、保存された時刻の順序を確かめる。利用者が改ざん・出自・完全性・信頼を聞いたときと、splog_summary に破損ブロックが出たとき（1 回）に呼ぶ。それ以外の通常の読解では呼ばない。全ブロックと CRC を読む。形式 v6 では SHA-256 のブロック連鎖をたどり（chain.status が ok / "
                 "broken（first_bad_block）/ incomplete）、封印 v2（seal_sha256_ok、chain_head_ok、file_length_ok、block_count_ok、stats_match）を確かめ、封印者を返す: "
                 "sealer.identity（present / absent）、sealer.public_key_fingerprint、signature.status（unsigned / ok / mismatch / not_checked。ok はユーザーが信頼する公開鍵 "
                 "verify_key を渡したときだけ）。形式 v5 は seal.content_sha256_ok。時刻列があれば順序の証人（order: outliers、jumped_ahead、late、max_lateness_s、"
