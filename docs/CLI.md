@@ -41,7 +41,7 @@ splog encode <in|-> <out|-> [options]
 | `--time-unit s\|ms\|us\|ns`, `--no-time` | numeric (Unix) time column unit; disable time-column detection |
 | `--delimiter ,\|tab\|;`, `--header`, `--no-header` | override CSV detection |
 | `--decimal auto\|float` | auto: store decimals exactly as scaled int32 when they fit |
-| `--allow-lossy`, `--allow-missing` | accept value changes / store missing values as NaN (float32; missing points go to stream B, never to the mainline) |
+| `--allow-lossy`, `--allow-missing` | accept value changes / store missing values as NaN (float32; missing points go to stream B, never to the mainline). A file in which every value is missing (an instrument that stopped) is encoded too: with `--allow-missing` when it has a single value column besides the time column, otherwise name the column with `--column` |
 | `--start ISO8601`, `--period 300s\|5min\|1h\|2.5ms\|360Hz` | time axis |
 | `--unit U`, `--name N` | metadata (23 / 63 bytes max) |
 | `--k K`, `--adaptive`, `--level L`, `--quiet` | detector, zstd level |
@@ -248,7 +248,7 @@ record): no network, no help from the sealer.
 | `sealed`, `seal` | seal version 1 (`content_sha256_ok`) or 2 (`seal_sha256_ok`, `chain_head_ok`, `file_length_ok`, `block_count_ok`, `flags_ok`); `stats_match`: the order statistics in the seal match the data |
 | `sealer` | `identity` (present/absent), `algorithm`, `public_key`, `public_key_fingerprint`, `fingerprint_ok`, `matches_verify_key` (with `--verify-key`), `signature`, `note` |
 | `signature` | `status`: `unsigned`, `ok`, `mismatch`, or `not_checked` (signed, but no `--verify-key`); `valid_for_embedded_key`: the signature matches the key in the file |
-| `expect.match`, `anchor` | with `--expect` / `--anchor`: whether the file matches the value or record kept elsewhere |
+| `expect.match`, `anchor` | with `--expect` / `--anchor`: whether the file matches the value or record kept elsewhere; `anchor.records` (lines read), `anchor.record_found` (a line for this file exists: same `file_sha256`, else the last line with the same file name, else the only line) |
 | `time_stream.complete` | every block has its time record, in order |
 | `order.outliers`, `jumped_ahead`, `late`, `max_lateness_s` | the order witness (see FORMAT.md) |
 | `order.backward_steps`, `max_backward_s` | how often and how far the time went back from one point to the next |
