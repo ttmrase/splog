@@ -379,9 +379,15 @@ static CsvData scan_csv(const std::string& s, const Args& A) {
         }
       }
     }
+    // A file in which every value is missing (an instrument that stopped) still has a value column: with
+    // --allow-missing and exactly one column besides the time column, that column is used without --column.
+    if (numeric.empty() && A.allow_missing) {
+      if (tcol != SIZE_MAX && ncol == 2) numeric.push_back(tcol == 0 ? 1 : 0);
+      else if (tcol == SIZE_MAX && ncol == 1) numeric.push_back(0);
+    }
     if (numeric.empty())
-      die("%s", TR("no numeric column found (columns that start with missing values are checked further down); choose one with --column",
-                   "数値の列が見つかりません（先頭が欠損の列は先まで調べました）。--column で指定してください"));
+      die("%s", TR("no numeric column found (columns that start with missing values are checked further down; a file in which every value is missing needs --column, or --allow-missing with a single value column); choose one with --column",
+                   "数値の列が見つかりません（先頭が欠損の列は先まで調べました。全部が欠損のファイルは --column か、値の列が1つなら --allow-missing で通ります）。--column で指定してください"));
     vcol = numeric[0];
     if (numeric.size() > 1 && !A.quiet) {
       std::string others;
