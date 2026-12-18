@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>splog</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <div class="brand">splog</div>
+  <nav id="tabs">
+    <button data-tab="encode" class="active" data-i18n="tab_encode">Import</button>
+    <button data-tab="library" data-i18n="tab_library">Library</button>
+    <button data-tab="viewer" data-i18n="tab_viewer">Viewer</button>
+    <span class="spacer"></span>
+    <button data-tab="verify" class="verify-tab" data-i18n="tab_verify">Verify</button>
+    <button data-tab="settings" class="gear" title="Settings" aria-label="Settings">&#9881;</button>
+  </nav>
+</header>
+
+<main>
+<!-- G1 -->
+<section id="tab-encode" class="tab active">
+  <div id="dropzone" class="dropzone">
+    <p data-i18n="drop_csv">Drop CSV / TSV files or folders here</p>
+    <p class="actions">
+      <label class="btn"><input type="file" id="pick-files" multiple accept=".csv,.tsv,.txt" hidden><span data-i18n="pick_files">Choose files</span></label>
+      <label class="btn"><input type="file" id="pick-folder" webkitdirectory multiple hidden><span data-i18n="pick_folder">Choose a folder</span></label>
+    </p>
+    <p class="muted"><span data-i18n="writes_to">Encoded files are written to</span> <code id="workdir1"></code></p>
+  </div>
+  <div class="toolbar">
+    <button id="enc-start" class="btn primary" data-i18n="enc_start">Encode all</button>
+    <button id="enc-clear" class="btn" data-i18n="enc_clear">Clear finished</button>
+    <span id="enc-counts" class="muted"></span>
+  </div>
+  <table id="queue" class="grid">
+    <thead><tr><th data-i18n="col_file">File</th><th data-i18n="col_size">Size</th><th data-i18n="col_state">State</th><th data-i18n="col_result">Result</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<!-- G2 -->
+<section id="tab-library" class="tab">
+  <div class="toolbar">
+    <input id="lib-search" type="search" data-i18n-ph="search_name" placeholder="Search by name">
+    <label><span data-i18n="sort_by">Sort</span>
+      <select id="lib-sort">
+        <option value="name" data-i18n="sort_name">Name</option>
+        <option value="anom" data-i18n="sort_anom">Anomalies (most first)</option>
+        <option value="mtime" data-i18n="sort_mtime">File date (newest first)</option>
+        <option value="start" data-i18n="sort_start">Data start (newest first)</option>
+      </select>
+    </label>
+    <button id="lib-refresh" class="btn" data-i18n="refresh">Refresh</button>
+    <span class="muted"><code id="workdir2"></code></span>
+  </div>
+  <table id="library" class="grid">
+    <thead><tr>
+      <th data-i18n="col_name">Name</th><th data-i18n="col_points">Points</th><th data-i18n="col_period">Period</th>
+      <th data-i18n="col_anom">Anomalies</th><th data-i18n="col_missing">Missing</th><th data-i18n="col_health">Health</th>
+      <th data-i18n="col_format">Format</th><th data-i18n="col_size">Size</th><th data-i18n="col_mtime">File date</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<!-- G3 / G4 -->
+<section id="tab-viewer" class="tab">
+  <div class="toolbar">
+    <select id="vw-file"></select>
+    <button id="vw-reset" class="btn" data-i18n="vw_all">Whole file</button>
+    <button id="vw-left" class="btn" title="&#8592;">&#8592;</button>
+    <button id="vw-right" class="btn" title="&#8594;">&#8594;</button>
+    <button id="vw-out" class="btn" data-i18n="vw_out">Zoom out</button>
+    <span class="spacer"></span>
+    <button id="vw-dl-all" class="btn" data-i18n="dl_all">Save all as CSV</button>
+    <button id="vw-dl-range" class="btn" data-i18n="dl_range">Save shown range as CSV</button>
+  </div>
+  <div id="vw-range" class="muted small"></div>
+  <div id="vw-meta" class="meta"></div>
+  <div class="plotwrap">
+    <canvas id="plot"></canvas>
+    <div id="tip" class="tip" hidden></div>
+  </div>
+  <canvas id="overview"></canvas>
+  <p class="muted small" data-i18n="vw_help">Drag on the chart to zoom into a range; wheel zooms; drag the strip below to move.</p>
+  <div id="legend" class="legend"></div>
+  <div class="cols">
+    <div class="col">
+      <h3 data-i18n="top_events">Top events</h3>
+      <div class="scroll"><table id="events" class="grid small"><thead><tr><th>#</th><th data-i18n="ev_start">Start</th><th data-i18n="ev_dur">Length</th><th data-i18n="ev_peak">Peak</th><th data-i18n="ev_diff">vs block mean</th></tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="col">
+      <h3 data-i18n="channels">Detection channels (optional)</h3>
+      <p class="muted small" data-i18n="channels_help">Not run by default, as in the CLI. Results are drawn as intervals on the chart.</p>
+      <label class="row"><input type="checkbox" id="ch-baseline"> <span>--baseline</span> <select id="ch-baseline-file"></select></label>
+      <label class="row"><input type="checkbox" id="ch-plateaus"> <span>--plateaus</span></label>
+      <label class="row"><input type="checkbox" id="ch-drift"> <span>--drift</span></label>
+      <button id="ch-run" class="btn" data-i18n="ch_run">Run</button> <span id="ch-state" class="muted small"></span>
+      <table id="intervals" class="grid small"><thead><tr><th data-i18n="iv_channel">Channel</th><th data-i18n="iv_range">Range</th><th data-i18n="iv_what">What</th></tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+</section>
+
+<!-- G5: the only place where proof is shown -->
+<section id="tab-verify" class="tab">
+  <h2 data-i18n="verify_title">Verify</h2>
+  <div id="vdrop" class="dropzone">
+    <p data-i18n="drop_splog">Drop splog files (.splg) or a folder here to verify them</p>
+    <p class="actions">
+      <label class="btn"><input type="file" id="v-pick-files" multiple accept=".splg,.splog" hidden><span data-i18n="pick_files">Choose files</span></label>
+      <label class="btn"><input type="file" id="v-pick-folder" webkitdirectory multiple hidden><span data-i18n="pick_folder_batch">Choose a folder (batch, with series numbers)</span></label>
+    </p>
+  </div>
+  <div class="toolbar">
+    <select id="v-work"></select>
+    <button id="v-run-work" class="btn" data-i18n="v_run_work">Verify this file</button>
+    <button id="v-run-dir" class="btn" data-i18n="v_run_dir">Verify the whole work folder</button>
+  </div>
+  <div class="toolbar">
+    <label><span data-i18n="v_expect">Expected SHA-256 (--expect, single files)</span>
+      <input id="v-expect" type="text" size="66" maxlength="64" spellcheck="false" placeholder="0123…"></label>
+  </div>
+  <div class="toolbar">
+    <label class="btn"><input type="file" id="v-key" accept=".pub" hidden><span data-i18n="v_key">Public key for the signature (--verify-key, optional)</span></label>
+    <span id="v-key-name" class="muted"></span>
+    <button id="v-key-clear" class="btn" hidden>&#215;</button>
+  </div>
+  <div id="v-results"></div>
+</section>
+
+<!-- G6 -->
+<section id="tab-settings" class="tab">
+  <h2 data-i18n="settings">Settings</h2>
+  <div id="settings-body"></div>
+</section>
+</main>
+
+<!-- column chooser (G1) -->
+<dialog id="coldlg">
+  <form method="dialog">
+    <h3 data-i18n="col_dlg_title">Choose the columns</h3>
+    <p class="muted" id="coldlg-file"></p>
+    <pre id="coldlg-reason" class="reason"></pre>
+    <label class="row"><span data-i18n="col_value">Value column</span> <select id="coldlg-value"></select></label>
+    <label class="row"><span data-i18n="col_time">Time column</span> <select id="coldlg-time"></select></label>
+    <label class="row"><input type="checkbox" id="coldlg-missing"> <span data-i18n="col_allow_missing">Store missing values as NaN (--allow-missing; values are stored as float32)</span></label>
+    <pre id="coldlg-head" class="head"></pre>
+    <menu>
+      <button value="cancel" class="btn" data-i18n="cancel">Cancel</button>
+      <button value="ok" class="btn primary" data-i18n="retry">Encode again</button>
+    </menu>
+  </form>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>

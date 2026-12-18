@@ -288,6 +288,32 @@ Checks the file and prints one JSON line: `file_sha256`, `bytes`, `format_versio
 with such lines and compares the file with the line for the same `file_sha256`, or the
 last line with the same file name.
 
+## gui
+
+```
+splog gui [folder] [--port N] [--no-browser]
+```
+
+Serves the local workbench (see the README) and prints its address,
+`http://127.0.0.1:PORT/?t=TOKEN`. `folder` is the work folder (default: the current
+folder): dropped CSV files are encoded into it as `name.splg` (`name (2).splg` when the
+name is taken; nothing is overwritten), and its `.splg` / `.splog` files make the
+library. Without `--port` a free port is chosen. Stop it with Ctrl+C.
+
+- Listens on 127.0.0.1 only. Requests need the token of this run and a `Host` of
+  `127.0.0.1:PORT` or `localhost:PORT`; anything else gets 403.
+- Every result comes from the same executable run as a child process (`encode`,
+  `summary`, `zoom`, `info`, `verify`, `decode`), with its JSON and exit code passed to
+  the page unchanged. The page draws and lists; it does not judge.
+- The import screen uses the CLI's defaults. Options are added only when chosen for a
+  file: `--allow-lossy`, `--allow-missing`, `--column N`, `--time-column N`, `--no-time`.
+  The first encode that creates the default sealer key shows the key in the settings
+  screen, not in the import screen.
+- Dropped files are kept in a temporary folder only while they are needed and removed
+  when the server stops. Nothing is sent outside this computer.
+- Detection channels (`--baseline`, `--plateaus`, `--drift`) run only when chosen in the
+  viewer, as in the CLI.
+
 ## keygen
 
 ```

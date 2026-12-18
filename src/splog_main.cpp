@@ -5,6 +5,7 @@
 //   splog zoom    <file> [...]           values in a range (JSON / CSV)
 //   splog decode  <file> [...]           write the values out (CSV / raw)
 //   splog info    <file>                 show the file header only (JSON)
+//   splog gui     [folder]               local web workbench (splog_gui.cpp)
 //   splog version
 // Links splog_enc.cpp and splog_cli.cpp built with SPLOG_EMBED.
 //
@@ -34,6 +35,7 @@
 
 int splog_enc_main(int argc, char** argv);
 int splog_cli_main(int argc, char** argv);
+int splog_gui_main(int argc, char** argv, const char* argv0);
 
 static void help() {
   std::printf(
@@ -53,6 +55,7 @@ static void help() {
       "  splog anchor  <file>          one JSON line (file SHA-256 + seal hash) to keep outside: timestamp authority, repository, notebook\n"
       "  splog keygen  <name>          Ed25519 key pair: name.key (secret, never shown) and name.pub\n"
       "  splog info    <file>\n"
+      "  splog gui     [folder]        [--port N] [--no-browser]   local workbench in the browser (127.0.0.1 only)\n"
       "  splog version\n"
       "\n"
       "%s",
@@ -153,6 +156,7 @@ int main(int argc0, char** argv0) {
     if (argc != 3) { std::fprintf(stderr, "%s", TR("usage: splog keygen <name>   (writes name.key and name.pub)\n", "使い方: splog keygen <名前>   （名前.key と 名前.pub を書きます）\n")); return 2; }
     return splog_sign::keygen(argv[2]);
   }
+  if (cmd == "gui") return splog_gui_main(argc - 1, argv + 1, argv[0]);
   if (cmd == "info" && argc == 3) return info(argv[2]);
   if (cmd == "version" || cmd == "--version" || cmd == "-V") { std::printf("splog %s (writes format v%d by default, reads v1-v%d; zstd %s)\n", SPLOG_VERSION, splog::kVersionMax, splog::kVersionMax, ZSTD_versionString()); return 0; }
   if (cmd == "help" || cmd == "--help" || cmd == "-h") { help(); return 0; }
