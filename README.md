@@ -143,7 +143,7 @@ block that differs.
 splog encode run.csv run.splg --keep-time --seal --sign --series lab1-hplc2 --state lab1.state
 splog anchor run.splg >> anchors.jsonl      # keep this line where the writer cannot change it
 splog verify run.splg --anchor anchors.jsonl --verify-key sealer.pub
-splog verify --dir runs/                    # also reports missing series numbers
+splog verify --dir runs/                    # also reports missing series numbers and times without points
 ```
 
 Everyday use does not change: `encode`, `decode`, `summary` and `zoom` take the same
