@@ -72,7 +72,9 @@ splog decode temperature.splg --out restored.csv
   `--allow-missing`. A blank line in the middle of the data counts as missing; it is
   never skipped silently. Missing points are stored as NaN and kept out of the
   mainline; `summary` lists them as `missing_runs` with the level just before and
-  after each run.
+  after each run. A file in which every value is missing (the instrument stopped) is
+  kept too: with a single value column `--allow-missing` is enough, otherwise add
+  `--column`.
 - **Time axis:** splog takes the start time and the period (the median interval) from
   the time column. You can also set them with `--start 2026-12-03T09:00:00+09:00` and
   `--period 300s|5min|360Hz`. Where the recorded timestamps jump, splog stores the

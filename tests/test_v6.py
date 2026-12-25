@@ -223,6 +223,33 @@ v = verify(w("g2.splog"), "--anchor", p.stdout.decode().strip(), rc=1)   # the r
 check(not v["anchor"]["file_sha256_match"], "inline anchor record")
 open(w("t1.splog"), "wb").write(bytearray(good[:-3]))
 run("anchor", w("t1.splog"), rc=1)   # no anchor for a file that fails
+# a record file with many lines (anchor ... >> anchors.jsonl): the line for this file is used, wherever it is
+write_csv(w("m2.csv"), 2000, 7)
+run("encode", w("m2.csv"), w("m2.splog"), "--keep-time", "--seal", "--key", w("lab.key"))
+write_csv(w("m3.csv"), 2000, 8)
+run("encode", w("m3.csv"), w("m3.splog"), "--keep-time", "--seal", "--key", w("lab.key"))
+with open(w("many.jsonl"), "w") as f:
+    for n in ("m2.splog", "g.splog"): f.write(run("anchor", w(n)).stdout.decode())
+v = verify(w("g.splog"), "--anchor", w("many.jsonl"))
+check(v["anchor"]["records"] == 2 and v["anchor"]["record_found"] and v["anchor"]["file_sha256_match"] and v["verdict"] == "ok", f"multi-line anchors: second line found {v['anchor']}")
+v = verify(w("m2.splog"), "--anchor", w("many.jsonl"))
+check(v["anchor"]["file_sha256_match"] and v["verdict"] == "ok", "multi-line anchors: first line found")
+v = verify(w("m3.splog"), "--anchor", w("many.jsonl"), rc=1)
+check(not v["anchor"]["record_found"] and v["verdict"] == "failed", "multi-line anchors: a file with no line fails")
+shutil.copy(w("m3.splog"), w("sub_m2.splog")); os.makedirs(w("sub"), exist_ok=True); shutil.move(w("sub_m2.splog"), w("sub/m2.splog"))
+v = verify(w("sub/m2.splog"), "--anchor", w("many.jsonl"), rc=1)
+check(v["anchor"]["record_found"] and not v["anchor"]["file_sha256_match"], "multi-line anchors: a replaced file is caught by its name")
+
+print("[5b] a file in which every value is missing (instrument stopped)")
+with open(w("empty.csv"), "w") as f:
+    f.write("time,temp\n" + "".join(f"2026-12-11T00:0{i}:00Z,\n" for i in range(5)))
+run("encode", w("empty.csv"), w("empty.splog"), "--keep-time", "--seal", "--key", w("lab.key"), rc=2)
+run("encode", w("empty.csv"), w("empty.splog"), "--keep-time", "--seal", "--key", w("lab.key"), "--allow-missing")
+check(run("decode", w("empty.splog")).stdout.decode().count("NaN") == 5, "all-missing file: one value column + --allow-missing encodes 5 NaN")
+with open(w("empty2.csv"), "w") as f:
+    f.write("time,a,b\n" + "".join(f"2026-12-11T00:0{i}:00Z,,\n" for i in range(3)))
+run("encode", w("empty2.csv"), w("empty2.splog"), "--allow-missing", rc=2)   # two value columns: still needs --column
+run("encode", w("empty2.csv"), w("empty2.splog"), "--allow-missing", "--column", "b")
 
 print("[6] acceptance 6: one file of a series removed -> verify --dir reports the missing number")
 d = w("series"); os.makedirs(d)

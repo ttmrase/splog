@@ -2109,10 +2109,16 @@ struct VerifyOpt {
   size_t max_list = 20;
   std::string expect;                 // lower-case hex, or empty
   bool anchor = false;                // --anchor given
-  std::string anchor_file_sha, anchor_seal_sha;   // from the record (seal may be empty)
+  struct AnchorRec { std::string file, file_sha, seal_sha; };   // one "splog anchor" line (file and seal may be empty)
+  std::vector<AnchorRec> anchors;     // every record of the --anchor argument, in order
   bool key = false;                   // --verify-key given
   uint8_t pk[32] = {}, fp[32] = {};
 };
+// file name without the folder (as "splog anchor" writes it)
+static std::string anchor_base_name(const std::string& p) {
+  const size_t k = p.find_last_of("/\\");
+  return k == std::string::npos ? p : p.substr(k + 1);
+}
 struct VerifyRes {
   bool opened = false;
   int version = 0;
@@ -2325,12 +2331,23 @@ static void verify_one(const std::string& path, const VerifyOpt& opt, StreamDeco
   if (!ident) R.nonconformities.push_back(v6 ? "no sealer identity" : "no sealer identity (format v" + std::to_string(fi.version) + ")");
   // external anchor record
   if (opt.anchor) {
-    const bool fm = fsha_ok && opt.anchor_file_sha == R.file_sha;
-    o.f(",\"anchor\":{\"given\":true,\"file_sha256_match\":%s,\"seal_sha256_match\":", fm ? "true" : "false");
-    if (!fm) problems.push_back("file SHA-256 differs from the anchor record");
-    if (opt.anchor_seal_sha.empty()) o.raw("null}");
+    // the record for this file: the one with the same file SHA-256, else the last one with the same file name,
+    // else (a single record) that one
+    const VerifyOpt::AnchorRec* rec = nullptr;
+    for (const auto& a : opt.anchors) if (fsha_ok && a.file_sha == R.file_sha) { rec = &a; break; }
+    if (!rec) {
+      const std::string bn = anchor_base_name(path);
+      for (const auto& a : opt.anchors) if (!a.file.empty() && a.file == bn) rec = &a;
+    }
+    if (!rec && opt.anchors.size() == 1) rec = &opt.anchors[0];
+    const bool fm = rec && fsha_ok && rec->file_sha == R.file_sha;
+    o.f(",\"anchor\":{\"given\":true,\"records\":%zu,\"record_found\":%s,\"file_sha256_match\":%s,\"seal_sha256_match\":",
+        opt.anchors.size(), rec ? "true" : "false", fm ? "true" : "false");
+    if (!rec) problems.push_back("no anchor record for this file (neither its SHA-256 nor its name is in the record file)");
+    else if (!fm) problems.push_back("file SHA-256 differs from the anchor record");
+    if (!rec || rec->seal_sha.empty()) o.raw("null}");
     else {
-      const bool sm = !R.seal_sha.empty() && opt.anchor_seal_sha == R.seal_sha;
+      const bool sm = !R.seal_sha.empty() && rec->seal_sha == R.seal_sha;
       o.raw(sm ? "true}" : "false}");
       if (!sm) problems.push_back("seal hash differs from the anchor record");
     }
@@ -2395,28 +2412,46 @@ static bool read_anchor(const std::string& arg, VerifyOpt& opt) {
   if (s.empty() || s[0] != '{') {
     FILE* f = splog_platform::u8fopen(arg, "rb");
     if (!f) return false;
-    char buf[4096];
-    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    s.clear();
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
     std::fclose(f);
-    s.assign(buf, n);
   }
-  auto field = [&](const char* k) -> std::string {
+  // raw JSON string value of key k in line l (handles \" and \\), or "" when absent / not a string
+  auto str_field = [](const std::string& l, const char* k) -> std::string {
     const std::string key = std::string("\"") + k + "\"";
-    size_t p = s.find(key);
+    size_t p = l.find(key);
     if (p == std::string::npos) return "";
-    p = s.find(':', p + key.size());
+    p = l.find(':', p + key.size());
     if (p == std::string::npos) return "";
     ++p;
-    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
-    if (p >= s.size() || s[p] != '"') return "";
-    const size_t e = s.find('"', p + 1);
-    return e == std::string::npos ? "" : lower_hex(s.substr(p + 1, e - p - 1));
+    while (p < l.size() && (l[p] == ' ' || l[p] == '\t')) ++p;
+    if (p >= l.size() || l[p] != '"') return "";
+    std::string v;
+    for (++p; p < l.size() && l[p] != '"'; ++p) {
+      if (l[p] == '\\' && p + 1 < l.size()) ++p;
+      v += l[p];
+    }
+    return v;
   };
-  opt.anchor_file_sha = field("file_sha256");
-  opt.anchor_seal_sha = field("seal_sha256");
   auto hex64 = [](const std::string& x) { if (x.size() != 64) return false; for (char c : x) if (!std::isxdigit(static_cast<unsigned char>(c))) return false; return true; };
-  if (!hex64(opt.anchor_file_sha)) return false;
-  if (!opt.anchor_seal_sha.empty() && !hex64(opt.anchor_seal_sha)) return false;
+  // one record per line (a file made with "splog anchor ... >> anchors.jsonl"); blank and other lines are skipped
+  size_t b = 0;
+  while (b < s.size()) {
+    size_t e = s.find('\n', b);
+    if (e == std::string::npos) e = s.size();
+    const std::string l = s.substr(b, e - b);
+    b = e + 1;
+    VerifyOpt::AnchorRec r;
+    r.file_sha = lower_hex(str_field(l, "file_sha256"));
+    if (!hex64(r.file_sha)) continue;
+    r.seal_sha = lower_hex(str_field(l, "seal_sha256"));
+    if (!r.seal_sha.empty() && !hex64(r.seal_sha)) return false;
+    r.file = str_field(l, "file");
+    opt.anchors.push_back(r);
+  }
+  if (opt.anchors.empty()) return false;
   opt.anchor = true;
   return true;
 }
