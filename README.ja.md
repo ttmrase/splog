@@ -56,7 +56,7 @@ splog が書くファイルは、すべて形式 v6 です。各ブロックを 
 splog encode run.csv run.splg --keep-time --seal --sign --series lab1-hplc2 --state lab1.state
 splog anchor run.splg >> anchors.jsonl      # この 1 行を書き手が変えられない場所に残す
 splog verify run.splg --anchor anchors.jsonl --verify-key sealer.pub
-splog verify --dir runs/                    # 連番の欠番も報告
+splog verify --dir runs/                    # 連番の欠番と、点のない時間も報告
 ```
 
 ふだんの使い方は変わりません。`encode`・`decode`・`summary`・`zoom` は従来どおりの引数で動き、表示も従来どおりです（summary の JSON の末尾に `sealer` が 1 項目増えるだけです）。証明が表に出るのは `splog verify` を実行したときだけです。アカウント・ネットワーク・外部サービスは要りません。外部への固定は利用者が任意で行うものです。

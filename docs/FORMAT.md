@@ -385,7 +385,9 @@ the file was written completely. The state file is text: `splog-series-state 1`,
 groups them by series ID and reports every number from 1 to the highest one that is
 missing, every number used twice, and series sealed with more than one key. A missing
 number at the end of a series (the newest file removed) cannot be seen from the files
-alone; compare the highest number with the state file or with an anchor record.
+alone; compare the highest number with the state file or with an anchor record. A device
+that was off writes no file, so the numbers show nothing; for files with time records
+`verify --dir` reports the times without points as `time_gaps`.
 
 ### External anchor
 
@@ -395,6 +397,12 @@ writer cannot change it: an RFC 3161 timestamp authority, OpenTimestamps, an
 institutional repository, or a paper lab notebook. splog has no anchoring service of its
 own. `splog verify --expect SHA256` or `--anchor RECORD` compares a file with it later;
 a file rebuilt and sealed again is self-consistent but fails this comparison.
+
+With a Git repository, the dates that `git log` shows are set by the machine that made the
+commit; they are not the time of arrival. That a line cannot be removed later comes from
+the repository's rules (no force push, no deletion). For the time of arrival, use what the
+receiving side recorded itself (for example the time it fetched the line) or a timestamp
+authority.
 
 ### Keys
 

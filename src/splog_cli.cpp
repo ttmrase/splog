@@ -235,6 +235,13 @@ static std::string iso_exact(int64_t ns, const TimeAxis& ta) {
 }
 
 // Version 5 order check over the time records (used by verify, and by summary for its "order" section).
+// Time without points between two neighbouring points: the step minus one period, or 0 when the step is at most 1.5 periods.
+static int64_t time_gap_ns(int64_t from, int64_t to, int64_t period_ns) {
+  if (period_ns <= 0 || to <= from) return 0;
+  const int64_t step = splog_io::sat_diff(to, from);
+  return step - period_ns > period_ns / 2 ? step - period_ns : 0;
+}
+static int64_t sat_add(int64_t a, int64_t b) { return a > INT64_MAX - b ? INT64_MAX : a + b; }   // a, b >= 0
 struct VerifyState {
   bool has_seal = false; Seal seal{}; uint64_t seal_off = 0;
   int64_t pend_seq = -1; uint32_t pend_n = 0;
@@ -250,6 +257,12 @@ struct VerifyState {
   struct Item { uint64_t index; int64_t t; bool early; int64_t late_ns; };
   std::vector<Item> listed; size_t max_list = 20;
   int64_t tol = -1;
+  // time gaps: a kept point more than 1.5 periods after the kept point before it (the device was off, or lines were lost)
+  struct Gap { int64_t from, to, missing_ns; };
+  int64_t period_ns = 0;        // 0: unknown, gaps are not looked for
+  int64_t first_kept = 0;
+  uint64_t ngaps = 0; int64_t gap_total = 0; Gap gap_max{0, 0, 0};
+  std::vector<Gap> gaps;        // the first max_list
   static void on_ext(void* u, const ExtRec& r) {
     VerifyState* v = static_cast<VerifyState*>(u);
     if (r.type == kExtSeal) { v->has_seal = true; v->seal = r.seal; v->seal_off = r.offset; return; }
@@ -277,6 +290,13 @@ struct VerifyState {
         if (v->listed.size() < v->max_list) v->listed.push_back({gi, t, early, ln});
       } else {
         if (v->have_kept && t < v->M && v->witness_ok) { v->witness_ok = false; v->first_violation = static_cast<int64_t>(gi); }
+        if (!v->have_kept) v->first_kept = t;
+        else if (const int64_t miss = time_gap_ns(v->M, t, v->period_ns)) {
+          const Gap g{v->M, t, miss};
+          ++v->ngaps; v->gap_total = sat_add(v->gap_total, miss);
+          if (miss > v->gap_max.missing_ns) v->gap_max = g;
+          if (v->gaps.size() < v->max_list) v->gaps.push_back(g);
+        }
         if (!v->have_kept || t > v->M) v->M = t;
         v->have_kept = true;
       }
@@ -2109,13 +2129,16 @@ struct VerifyOpt {
   size_t max_list = 20;
   std::string expect;                 // lower-case hex, or empty
   bool anchor = false;                // --anchor given
-  struct AnchorRec { std::string file, file_sha, seal_sha; };   // one "splog anchor" line (file and seal may be empty)
+  struct AnchorRec {                  // one "splog anchor" line (every field but file_sha may be absent)
+    std::string file, file_sha, seal_sha, series_id;
+    bool has_series = false; uint64_t seq = 0;
+  };
   std::vector<AnchorRec> anchors;     // every record of the --anchor argument, in order
   bool key = false;                   // --verify-key given
   uint8_t pk[32] = {}, fp[32] = {};
 };
 // file name without the folder (as "splog anchor" writes it)
-static std::string anchor_base_name(const std::string& p) {
+static std::string base_name(const std::string& p) {
   const size_t k = p.find_last_of("/\\");
   return k == std::string::npos ? p : p.substr(k + 1);
 }
@@ -2126,6 +2149,12 @@ struct VerifyRes {
   bool sealed = false, has_series = false;
   std::string series_id, key_fp, file_sha, seal_sha, chain_head;
   uint64_t seq = 0, points = 0, bytes = 0;
+  // time range and gaps (files with time records), for the gaps between the files of a series
+  struct Gap { std::string from, to; int64_t missing_ns; };
+  bool has_times = false; int64_t t_first = 0, t_last = 0, period_ns = 0;
+  std::string first_iso, last_iso;
+  uint64_t ngaps = 0; int64_t gap_total = 0; Gap gap_max{"", "", 0};
+  std::vector<Gap> gaps;
   std::vector<std::string> problems, unverified, nonconformities;
 };
 static std::string json_list(const std::vector<std::string>& v) {
@@ -2133,6 +2162,14 @@ static std::string json_list(const std::vector<std::string>& v) {
   for (size_t i = 0; i < v.size(); ++i) { if (i) o.raw(","); o.str(v[i]); }
   o.raw("]");
   return o.s;
+}
+static void put_gap(Out& o, const VerifyRes::Gap& g) {
+  o.raw("\"from\":"); o.str(g.from); o.raw(",\"to\":"); o.str(g.to);
+  o.raw(",\"missing_s\":"); o.num(double(g.missing_ns) / 1e9);
+}
+static void put_gap_totals(Out& o, uint64_t n, int64_t total_ns, int64_t longest_ns) {
+  o.f("\"count\":%" PRIu64 ",\"total_missing_s\":", n); o.num(double(total_ns) / 1e9);
+  o.raw(",\"longest_missing_s\":"); o.num(double(longest_ns) / 1e9);
 }
 static void verify_one(const std::string& path, const VerifyOpt& opt, StreamDecoder& sd, Out& o, VerifyRes& R) {
   R = VerifyRes{};
@@ -2161,6 +2198,7 @@ static void verify_one(const std::string& path, const VerifyOpt& opt, StreamDeco
   static VerifyState v;
   v = VerifyState{};
   v.tol = opt.tol_ns; v.max_list = opt.max_list;
+  v.period_ns = ta.period && ta.p < 1e9 ? static_cast<int64_t>(std::llround(ta.p * 1e9)) : 0;
   sd.set_ext_handler(VerifyState::on_ext, &v);
   // version 6: follow the chain past blocks whose payload alone is damaged, so the first changed block can be named
   struct Bad { std::vector<uint64_t> blocks; static void cb(void* u, uint64_t b, uint64_t, uint32_t, Fail) { static_cast<Bad*>(u)->blocks.push_back(b); } } bad;
@@ -2331,25 +2369,33 @@ static void verify_one(const std::string& path, const VerifyOpt& opt, StreamDeco
   if (!ident) R.nonconformities.push_back(v6 ? "no sealer identity" : "no sealer identity (format v" + std::to_string(fi.version) + ")");
   // external anchor record
   if (opt.anchor) {
-    // the record for this file: the one with the same file SHA-256, else the last one with the same file name,
-    // else (a single record) that one
+    // the record for this file: the one with the same file SHA-256, else the last one with the same series number,
+    // else the last one with the same file name, else a single record unless it names another file of a series
     const VerifyOpt::AnchorRec* rec = nullptr;
-    for (const auto& a : opt.anchors) if (fsha_ok && a.file_sha == R.file_sha) { rec = &a; break; }
-    if (!rec) {
-      const std::string bn = anchor_base_name(path);
-      for (const auto& a : opt.anchors) if (!a.file.empty() && a.file == bn) rec = &a;
+    const char* by = nullptr;
+    const std::string bn = base_name(path);
+    for (const auto& a : opt.anchors) if (fsha_ok && a.file_sha == R.file_sha) { rec = &a; by = "file_sha256"; break; }
+    if (!rec && R.has_series) for (const auto& a : opt.anchors) if (a.has_series && a.series_id == R.series_id && a.seq == R.seq) { rec = &a; by = "series_number"; }
+    if (!rec) for (const auto& a : opt.anchors) if (!a.file.empty() && a.file == bn) { rec = &a; by = "file"; }
+    if (!rec && opt.anchors.size() == 1) {
+      const auto& a = opt.anchors[0];
+      if (a.file.empty() || !a.has_series || !R.has_series) { rec = &a; by = "only_record"; }
     }
-    if (!rec && opt.anchors.size() == 1) rec = &opt.anchors[0];
-    const bool fm = rec && fsha_ok && rec->file_sha == R.file_sha;
-    o.f(",\"anchor\":{\"given\":true,\"records\":%zu,\"record_found\":%s,\"file_sha256_match\":%s,\"seal_sha256_match\":",
-        opt.anchors.size(), rec ? "true" : "false", fm ? "true" : "false");
-    if (!rec) problems.push_back("no anchor record for this file (neither its SHA-256 nor its name is in the record file)");
-    else if (!fm) problems.push_back("file SHA-256 differs from the anchor record");
-    if (!rec || rec->seal_sha.empty()) o.raw("null}");
-    else {
-      const bool sm = !R.seal_sha.empty() && rec->seal_sha == R.seal_sha;
-      o.raw(sm ? "true}" : "false}");
-      if (!sm) problems.push_back("seal hash differs from the anchor record");
+    o.f(",\"anchor\":{\"given\":true,\"records\":%zu,\"record_found\":%s", opt.anchors.size(), rec ? "true" : "false");
+    if (!rec) {
+      // nothing to compare with is not a mismatch: the file is reported as not checked (partial), never as ok
+      o.raw(",\"file_sha256_match\":null,\"seal_sha256_match\":null}");
+      unverified.push_back("anchor (no record for this file: its SHA-256, series number and name are not in the records given)");
+    } else {
+      const bool fm = fsha_ok && rec->file_sha == R.file_sha;
+      o.f(",\"matched_by\":\"%s\",\"file_sha256_match\":%s,\"seal_sha256_match\":", by, fm ? "true" : "false");
+      if (!fm) problems.push_back("file SHA-256 differs from the anchor record");
+      if (rec->seal_sha.empty()) o.raw("null}");
+      else {
+        const bool sm = !R.seal_sha.empty() && rec->seal_sha == R.seal_sha;
+        o.raw(sm ? "true}" : "false}");
+        if (!sm) problems.push_back("seal hash differs from the anchor record");
+      }
     }
   }
   // time stream and order
@@ -2386,6 +2432,18 @@ static void verify_one(const std::string& path, const VerifyOpt& opt, StreamDeco
       o.raw("}");
     }
     o.f("],\"listed_all\":%s}", v.listed.size() == v.k ? "true" : "false");
+    if (v.have_kept) {
+      R.has_times = true; R.t_first = v.first_kept; R.t_last = v.M; R.period_ns = v.period_ns;
+      R.first_iso = iso_exact(v.first_kept, ta); R.last_iso = iso_exact(v.M, ta);
+    }
+    if (v.ngaps) {   // information, not a problem: the verdict does not depend on it
+      auto conv = [&](const VerifyState::Gap& g) { return VerifyRes::Gap{iso_exact(g.from, ta), iso_exact(g.to, ta), g.missing_ns}; };
+      R.ngaps = v.ngaps; R.gap_total = v.gap_total; R.gap_max = conv(v.gap_max);
+      for (const auto& g : v.gaps) R.gaps.push_back(conv(g));
+      o.raw(",\"time_gaps\":{"); put_gap_totals(o, R.ngaps, R.gap_total, R.gap_max.missing_ns); o.raw(",\"listed\":[");
+      for (size_t i = 0; i < R.gaps.size(); ++i) { if (i) o.raw(","); o.raw("{"); put_gap(o, R.gaps[i]); o.raw("}"); }
+      o.f("],\"listed_all\":%s}", R.gaps.size() == R.ngaps ? "true" : "false");
+    }
   }
   std::fclose(src.f);
   o.raw(",\"problems\":"); o.raw(json_list(problems).c_str());
@@ -2406,17 +2464,25 @@ static void verify_one(const std::string& path, const VerifyOpt& opt, StreamDeco
 }
 static int verdict_rc(const std::string& v) { return v == "ok" ? 0 : v == "partial" ? 4 : v == "nonconforming" ? 5 : 1; }
 
-// "splog anchor" record (one JSON line) -> file SHA-256 and seal hash. The argument is a file holding the record, or the record itself.
+// "splog anchor" records (one JSON line each). The argument is a file holding them, a folder of such files (every
+// *.jsonl directly in it, in name order), or one record itself.
 static bool read_anchor(const std::string& arg, VerifyOpt& opt) {
   std::string s = arg;
   if (s.empty() || s[0] != '{') {
-    FILE* f = splog_platform::u8fopen(arg, "rb");
-    if (!f) return false;
+    std::vector<std::string> paths, names;
+    if (splog_platform::list_files(arg, names)) {
+      for (const auto& n : names) if (n.size() > 6 && n.compare(n.size() - 6, 6, ".jsonl") == 0) paths.push_back(splog_platform::path_join(arg, n));
+    } else paths.push_back(arg);
     s.clear();
-    char buf[65536];
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
-    std::fclose(f);
+    for (const auto& p : paths) {
+      FILE* f = splog_platform::u8fopen(p, "rb");
+      if (!f) return false;
+      char buf[65536];
+      size_t n;
+      while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+      std::fclose(f);
+      s += '\n';   // a last line without a line break must not run into the next file
+    }
   }
   // raw JSON string value of key k in line l (handles \" and \\), or "" when absent / not a string
   auto str_field = [](const std::string& l, const char* k) -> std::string {
@@ -2449,6 +2515,13 @@ static bool read_anchor(const std::string& arg, VerifyOpt& opt) {
     r.seal_sha = lower_hex(str_field(l, "seal_sha256"));
     if (!r.seal_sha.empty() && !hex64(r.seal_sha)) return false;
     r.file = str_field(l, "file");
+    r.series_id = str_field(l, "series_id");
+    const size_t q = l.find("\"series_number\":");
+    if (!r.series_id.empty() && q != std::string::npos) {
+      const char* c = l.c_str() + q + 16;
+      while (*c == ' ') ++c;
+      if (std::isdigit(static_cast<unsigned char>(*c))) { r.has_series = true; r.seq = std::strtoull(c, nullptr, 10); }
+    }
     opt.anchors.push_back(r);
   }
   if (opt.anchors.empty()) return false;
@@ -2464,16 +2537,13 @@ static bool is_splog_file(const std::string& path) {
   std::fclose(f);
   return ok;
 }
-static std::string base_name(const std::string& p) {
-  const size_t k = p.find_last_of("/\\");
-  return k == std::string::npos ? p : p.substr(k + 1);
-}
 
 // verify --dir: every splog file directly in a folder; series numbers grouped by series ID
 static int verify_dir(const std::string& dir, const VerifyOpt& opt, StreamDecoder& sd, Out& o) {
   std::vector<std::string> names;
   if (!splog_platform::list_files(dir, names)) { std::fprintf(stderr, TR("cannot read the folder %s\n", "フォルダ %s を読めません\n"), dir.c_str()); return 2; }
-  struct Ser { std::vector<std::pair<uint64_t, std::string>> nums; std::vector<std::string> fps; };
+  struct FileTimes { bool has = false; int64_t first = 0, last = 0, period_ns = 0; std::string first_iso, last_iso; uint64_t ngaps = 0; int64_t gap_total = 0, gap_longest = 0; std::vector<VerifyRes::Gap> gaps; };
+  struct Ser { std::vector<std::pair<uint64_t, std::string>> nums; std::vector<std::string> fps; std::unordered_map<std::string, FileTimes> times; };
   std::vector<std::string> ids;
   std::unordered_map<std::string, Ser> ser;
   std::vector<std::string> problems, unverified, nonconf;
@@ -2503,6 +2573,7 @@ static int verify_dir(const std::string& dir, const VerifyOpt& opt, StreamDecode
       if (!ser.count(R.series_id)) ids.push_back(R.series_id);
       Ser& s = ser[R.series_id];
       s.nums.push_back({R.seq, n});
+      s.times[n] = FileTimes{R.has_times, R.t_first, R.t_last, R.period_ns, R.first_iso, R.last_iso, R.ngaps, R.gap_total, R.gap_max.missing_ns, R.gaps};
       if (!R.key_fp.empty() && std::find(s.fps.begin(), s.fps.end(), R.key_fp) == s.fps.end()) s.fps.push_back(R.key_fp);
     } else ++unnumbered;
   }
@@ -2527,6 +2598,38 @@ static int verify_dir(const std::string& dir, const VerifyOpt& opt, StreamDecode
     o.f("],\"missing_listed_all\":%s,\"duplicates\":[", missing.size() == nmiss ? "true" : "false");
     for (size_t i = 0; i < dup.size(); ++i) o.f(i ? ",%" PRIu64 : "%" PRIu64, dup[i]);
     o.raw("],\"sealer_fingerprints\":"); o.raw(json_list(s.fps).c_str());
+    // times without points, inside the files and between one file and the next (a device that is switched off writes
+    // nothing: no missing values, no missing number). Information: the verdict does not depend on it.
+    {
+      Out list;
+      uint64_t cnt = 0, listed = 0; int64_t total = 0, longest = 0;
+      auto put = [&](const VerifyRes::Gap& g, const std::string& after, const std::string& before) {
+        if (listed >= opt.max_list) return;
+        if (listed++) list.raw(",");
+        list.raw("{"); put_gap(list, g);
+        list.raw(",\"last_file_before\":"); list.str(after); list.raw(",\"first_file_after\":"); list.str(before); list.raw("}");
+      };
+      const FileTimes* prev = nullptr; const std::string* prev_name = nullptr;
+      for (size_t i = 0; i < s.nums.size(); ++i) {
+        if (i && s.nums[i].first == s.nums[i - 1].first) continue;   // a repeated number is reported above
+        const std::string& name = s.nums[i].second;
+        const FileTimes& ft = s.times[name];
+        if (prev && ft.has) {
+          if (const int64_t miss = time_gap_ns(prev->last, ft.first, std::max(prev->period_ns, ft.period_ns))) {
+            ++cnt; total = sat_add(total, miss); longest = std::max(longest, miss);
+            put(VerifyRes::Gap{prev->last_iso, ft.first_iso, miss}, *prev_name, name);
+          }
+        }
+        cnt += ft.ngaps; total = sat_add(total, ft.gap_total); longest = std::max(longest, ft.gap_longest);
+        for (const auto& g : ft.gaps) put(g, name, name);
+        if (ft.has) { prev = &ft; prev_name = &name; }
+      }
+      if (prev) {
+        o.raw(",\"time_gaps\":{"); put_gap_totals(o, cnt, total, longest);
+        o.raw(",\"listed\":["); o.raw(list.s.c_str());
+        o.f("],\"listed_all\":%s}", listed == cnt ? "true" : "false");
+      }
+    }
     o.raw("}");
     char b[256];
     if (nmiss) { std::snprintf(b, sizeof b, "series %s: %" PRIu64 " missing number(s) between 1 and %" PRIu64, ids[si].c_str(), nmiss, last); problems.push_back(b); }
@@ -2574,7 +2677,7 @@ static void usage() {
                "  splog-cli zoom <file> (--start i --count n | --center i --window w) [--json|--csv] [--timing]\n"
                "  splog-cli decode <file> [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
                "  splog-cli verify <file> [--expect SHA256] [--anchor RECORD] [--verify-key KEY.pub] [--tolerance 500ms] [--list N]\n"
-               "  splog-cli verify --dir <folder> [--verify-key KEY.pub]   (every splog file; missing / repeated series numbers)\n"
+               "  splog-cli verify --dir <folder> [--anchor RECORD] [--verify-key KEY.pub]   (every splog file; missing / repeated series numbers, time gaps)\n"
                "  splog-cli anchor <file> [--verify-key KEY.pub]           (one JSON line to keep outside: file SHA-256 + seal hash)\n"
                "%s", TR("exit: 0 ok, 1 file truncated/corrupt or verify failed (output still written), 2 usage/IO error, 3 compare --strict config mismatch,\n"
                         "      4 verify partial (nothing failed, but something could not be checked, e.g. a signature without --verify-key)\n",

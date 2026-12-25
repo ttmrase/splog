@@ -49,7 +49,7 @@ static void help() {
       "  splog zoom    <file>          (--start i --count n | --center i --window w) [--json|--csv]\n"
       "  splog decode  <file>          [--start i --count n] [--format csv|raw|raw-src] [--out path]\n"
       "  splog verify  <file>          [--expect SHA256] [--anchor RECORD] [--verify-key KEY.pub] [--tolerance 500ms] [--list N]\n"
-      "  splog verify  --dir <folder>  [--verify-key KEY.pub]   (every splog file; missing / repeated series numbers)\n"
+      "  splog verify  --dir <folder>  [--anchor RECORD] [--verify-key KEY.pub]   (every splog file; missing / repeated series numbers, time gaps)\n"
       "  splog anchor  <file>          one JSON line (file SHA-256 + seal hash) to keep outside: timestamp authority, repository, notebook\n"
       "  splog keygen  <name>          Ed25519 key pair: name.key (secret, never shown) and name.pub\n"
       "  splog info    <file>\n"

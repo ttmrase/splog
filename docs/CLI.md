@@ -232,7 +232,7 @@ and `sealed`. Every file gets `sealer` (`identity` present/absent, `public_key`,
 
 ```
 splog verify <file> [--expect SHA256] [--anchor RECORD] [--verify-key KEY.pub] [--tolerance 500ms] [--list N]
-splog verify --dir <folder> [--verify-key KEY.pub] [--tolerance 500ms]
+splog verify --dir <folder> [--anchor RECORD] [--verify-key KEY.pub] [--tolerance 500ms] [--list N]
 ```
 
 Reads every block (all CRCs), the hash chain, every time record, the seal and the
@@ -248,7 +248,8 @@ record): no network, no help from the sealer.
 | `sealed`, `seal` | seal version 1 (`content_sha256_ok`) or 2 (`seal_sha256_ok`, `chain_head_ok`, `file_length_ok`, `block_count_ok`, `flags_ok`); `stats_match`: the order statistics in the seal match the data |
 | `sealer` | `identity` (present/absent), `algorithm`, `public_key`, `public_key_fingerprint`, `fingerprint_ok`, `matches_verify_key` (with `--verify-key`), `signature`, `note` |
 | `signature` | `status`: `unsigned`, `ok`, `mismatch`, or `not_checked` (signed, but no `--verify-key`); `valid_for_embedded_key`: the signature matches the key in the file |
-| `expect.match`, `anchor` | with `--expect` / `--anchor`: whether the file matches the value or record kept elsewhere; `anchor.records` (lines read), `anchor.record_found` (a line for this file exists: same `file_sha256`, else the last line with the same file name, else the only line) |
+| `expect.match`, `anchor` | with `--expect` / `--anchor`: whether the file matches the value or record kept elsewhere; see "Anchor records" below |
+| `time_gaps` | only when there is one: times without points inside the file (a step of more than 1.5 periods), `count`, `total_missing_s`, `longest_missing_s` and the first N as `listed` (`from`, `to`, `missing_s`). Information only: the verdict does not depend on it |
 | `time_stream.complete` | every block has its time record, in order |
 | `order.outliers`, `jumped_ahead`, `late`, `max_lateness_s` | the order witness (see FORMAT.md) |
 | `order.backward_steps`, `max_backward_s` | how often and how far the time went back from one point to the next |
@@ -256,7 +257,7 @@ record): no network, no help from the sealer.
 | `order.outliers_beyond_tolerance` | with `--tolerance`: outliers that jumped ahead or are late by more than the tolerance |
 | `order.listed` | the first N outliers (`--list`, default 20): index, time, kind, lateness_s |
 | `problems` | every failed check |
-| `unverified` | everything that could not be checked (a signature without `--verify-key`) |
+| `unverified` | everything that could not be checked (a signature without `--verify-key`, a file with no anchor record) |
 | `conformance` | `conforming`, `nonconformities` (no chain, no sealer identity) |
 | `verdict` | `failed`, `nonconforming`, `partial` or `ok` (in that order of precedence) |
 
@@ -272,8 +273,28 @@ Without `--expect` or `--anchor`, `ok` means the file is self-consistent, not th
 was never replaced (see "Trust boundary" in FORMAT.md).
 
 `--dir` checks every splog file in the folder (not subfolders) and adds `series`:
-for each series ID the numbers found, `missing` numbers, `duplicates` and the sealer
-fingerprints. The verdict is the worst of the files, and `failed` if a number is missing.
+for each series ID the numbers found, `missing` numbers, `duplicates`, the sealer
+fingerprints and `time_gaps`. The verdict is the worst of the files, and `failed` if a
+number is missing.
+
+**A device that was off.** A logger that is switched off writes nothing, so there are no
+missing values and no missing series number, and every file is `ok`. `series[].time_gaps`
+shows it for files with time records (`--keep-time`): it adds the gaps inside the files to
+the gaps between one file and the next, and lists `from`, `to`, `missing_s`,
+`last_file_before` and `first_file_after`. `missing_s` is the step minus one period. It is
+information, not a failure: splog cannot tell a power cut from a pause that was intended.
+
+**Anchor records.** `--anchor` takes one record, a file with any number of records, or a
+folder (every `*.jsonl` directly in it). The record for a file is the one with the same
+`file_sha256`, else the last one with the same series ID and number, else the last one
+with the same file name; a single record is used as it is, unless it belongs to another
+file of a numbered series. `anchor.matched_by` says which rule applied.
+
+| `anchor` | Verdict | Meaning |
+|---|---|---|
+| `record_found: true`, `file_sha256_match: true` | not affected | the file is the one that was anchored |
+| `record_found: true`, `file_sha256_match: false` | `failed` | a record for this file exists and the file differs from it |
+| `record_found: false`, `file_sha256_match: null` | `partial` | no record for this file, nothing to compare with: look for the right record file; do not treat the file as confirmed |
 
 ## anchor
 
@@ -285,8 +306,7 @@ Checks the file and prints one JSON line: `file_sha256`, `bytes`, `format_versio
 `points`, `seal_sha256`, `chain_head`, `series_id`, `series_number`,
 `sealer_fingerprint`, `conforming`. Keep the line somewhere the writer cannot change
 (a timestamp authority, a repository, a lab notebook); `verify --anchor` takes a file
-with such lines and compares the file with the line for the same `file_sha256`, or the
-last line with the same file name.
+with such lines, or a folder of `*.jsonl` files (see "Anchor records" above).
 
 ## keygen
 

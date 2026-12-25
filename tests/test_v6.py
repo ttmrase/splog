@@ -234,8 +234,8 @@ v = verify(w("g.splog"), "--anchor", w("many.jsonl"))
 check(v["anchor"]["records"] == 2 and v["anchor"]["record_found"] and v["anchor"]["file_sha256_match"] and v["verdict"] == "ok", f"multi-line anchors: second line found {v['anchor']}")
 v = verify(w("m2.splog"), "--anchor", w("many.jsonl"))
 check(v["anchor"]["file_sha256_match"] and v["verdict"] == "ok", "multi-line anchors: first line found")
-v = verify(w("m3.splog"), "--anchor", w("many.jsonl"), rc=1)
-check(not v["anchor"]["record_found"] and v["verdict"] == "failed", "multi-line anchors: a file with no line fails")
+v = verify(w("m3.splog"), "--anchor", w("many.jsonl"), rc=4)
+check(not v["anchor"]["record_found"] and v["anchor"]["file_sha256_match"] is None and v["verdict"] == "partial" and v["problems"] == [] and any("no record" in x for x in v["unverified"]), "multi-line anchors: a file with no line is not checked, not a mismatch")
 shutil.copy(w("m3.splog"), w("sub_m2.splog")); os.makedirs(w("sub"), exist_ok=True); shutil.move(w("sub_m2.splog"), w("sub/m2.splog"))
 v = verify(w("sub/m2.splog"), "--anchor", w("many.jsonl"), rc=1)
 check(v["anchor"]["record_found"] and not v["anchor"]["file_sha256_match"], "multi-line anchors: a replaced file is caught by its name")
@@ -272,6 +272,46 @@ check(dv["series"][0]["duplicates"] == [2], "repeated number")
 run("encode", w("run1.csv"), w("x.splog"), "--series", "OTHER", "--state", w("hplc.state"), rc=2)   # the state file belongs to HPLC-1
 dv = json.loads(run("verify", "--dir", d, rc=1).stdout)   # without --verify-key the signed files are partial, plus the gap
 check(dv["unverified"] and dv["verdict"] == "failed", "dir without key")
+
+print("[6b] series: anchors by series number, a folder of records, times without points")
+d = w("hourly"); os.makedirs(d); rd = w("records"); os.makedirs(rd)
+def hourly(name, h, mins, out, state, series="pi", spike=None):
+    with open(w("h.csv"), "w") as f:
+        f.write("time,value\n" + "".join(f"2026-12-15T{h:02d}:{m:02d}:00+09:00,{-36 + (m % 5) / 10 + (6 if m == spike else 0):.1f}\n" for m in mins))
+    run("encode", w("h.csv"), out, "--keep-time", "--seal", "--sign", "--key", w("lab.key"), "--series", series, "--state", w(state))
+def H(n): return os.path.join(d, n)
+hourly("a", 0, range(0, 27), H("T00.splg"), "pi.state")                              # off from 00:26 ...
+hourly("b", 1, range(3, 60), H("T01.splg"), "pi.state")                              # ... to 01:03: 37 min step, 36 min missing
+hourly("c", 2, [m for m in range(60) if not 20 <= m < 25], H("T02.splg"), "pi.state")   # 5 points missing inside the file
+hourly("d", 5, range(60), H("T05.splg"), "pi.state")                                 # 03 and 04 never written: 120 min missing
+dv = json.loads(run("verify", "--dir", d, "--verify-key", w("lab.pub")).stdout)
+g = dv["series"][0]["time_gaps"]
+check(dv["verdict"] == "ok" and dv["series"][0]["missing"] == [], "device off: files ok, no missing number")
+check((g["count"], g["total_missing_s"], g["longest_missing_s"], g["listed_all"]) == (3, 161 * 60, 120 * 60, True), f"time gaps {g}")
+check([(x["missing_s"], x["last_file_before"], x["first_file_after"]) for x in g["listed"]] == [(2160, "T00.splg", "T01.splg"), (300, "T02.splg", "T02.splg"), (7200, "T02.splg", "T05.splg")], f"where the gaps are {g['listed']}")
+check(g["listed"][0]["from"] == "2026-12-15T00:26:00+09:00" and g["listed"][0]["to"] == "2026-12-15T01:03:00+09:00", "gap ends")
+g = json.loads(run("verify", "--dir", d, "--verify-key", w("lab.pub"), "--list", "1").stdout)["series"][0]["time_gaps"]
+check(g["count"] == 3 and len(g["listed"]) == 1 and not g["listed_all"], "--list limits the gaps listed, not the count")
+v = verify(H("T02.splg"), "--verify-key", w("lab.pub"))
+check(v["verdict"] == "ok" and v["time_gaps"]["count"] == 1 and v["time_gaps"]["listed"][0]["missing_s"] == 300, f"gap inside one file {v.get('time_gaps')}")
+check("time_gaps" not in verify(H("T05.splg"), "--verify-key", w("lab.pub")), "no gap, no field")
+open(os.path.join(rd, "day1.jsonl"), "w").write("".join(run("anchor", H(n)).stdout.decode() for n in ("T00.splg", "T01.splg")).rstrip("\n"))   # no line break at the end
+open(os.path.join(rd, "day2.jsonl"), "w").write("".join(run("anchor", H(n)).stdout.decode() for n in ("T02.splg", "T05.splg")))
+open(os.path.join(rd, "notes.txt"), "w").write("not a record")
+for n in ("T01.splg", "T02.splg"):
+    v = verify(H(n), "--anchor", rd, "--verify-key", w("lab.pub"))
+    check(v["anchor"]["records"] == 4 and v["anchor"]["matched_by"] == "file_sha256" and v["verdict"] == "ok", f"folder of records {n} {v['anchor']}")
+check(json.loads(run("verify", "--dir", d, "--anchor", rd, "--verify-key", w("lab.pub")).stdout)["verdict"] == "ok", "--dir with --anchor FOLDER")
+one = run("anchor", H("T00.splg")).stdout.decode().strip()
+v = verify(H("T01.splg"), "--anchor", one, "--verify-key", w("lab.pub"), rc=4)   # the record of another file of the series
+check(not v["anchor"]["record_found"] and v["verdict"] == "partial", "another file's record is not a mismatch")
+hourly("a", 0, range(0, 27), w("renamed.splg"), "pi2.state", spike=5)             # edited, sealed again as number 1, renamed
+v = verify(w("renamed.splg"), "--anchor", rd, "--verify-key", w("lab.pub"), rc=1)
+check(v["anchor"]["matched_by"] == "series_number" and not v["anchor"]["file_sha256_match"] and v["verdict"] == "failed", f"edited and renamed: caught by its series number {v['anchor']}")
+hourly("a", 0, range(0, 27), w("T00.splg"), "pi3.state", series="other", spike=5)   # edited, other series, same name
+v = verify(w("T00.splg"), "--anchor", rd, "--verify-key", w("lab.pub"), rc=1)
+check(v["anchor"]["matched_by"] == "file" and v["verdict"] == "failed", "edited under another series: caught by its name")
+run("verify", H("T00.splg"), "--anchor", d, rc=2)   # a folder without records
 
 print("[7] acceptance 7: only the sealer identity changed -> chain broken (file header)")
 b = bytearray(good)
